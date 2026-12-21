@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Captur</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="console">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <img src="../icons/icon32.png" alt="" class="brand-icon" width="22" height="22">
+        <span class="brand-name">Captur</span>
+      </div>
+      <div class="topbar-right">
+        <div class="status-pill" id="server-status" title="Status do servidor local">
+          <span class="status-led" id="status-led"></span>
+          <span id="status-text">Verificando...</span>
+        </div>
+        <button type="button" class="icon-btn" id="btn-settings" title="Configurações" aria-label="Configurações">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Settings Drawer -->
+    <section class="settings-panel hidden" id="settings-panel">
+      <div class="field-group">
+        <label for="input-download-dir">Pasta de destino (servidor local)</label>
+        <div class="inline-row">
+          <input type="text" id="input-download-dir" placeholder="C:\Users\...\Downloads\Captur">
+          <button type="button" class="btn-secondary" id="btn-save-dir">Salvar</button>
+        </div>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-save-as">
+        <span>Perguntar onde salvar no modo direto do navegador</span>
+      </label>
+      <div class="settings-actions">
+        <button type="button" class="btn-ghost" id="btn-open-base-folder">Abrir pasta de downloads</button>
+        <button type="button" class="btn-ghost hidden" id="btn-stop-server">Encerrar servidor</button>
+        <span class="settings-msg" id="settings-msg"></span>
+      </div>
+    </section>
+
+    <!-- URL Input Bar -->
+    <section class="url-bar">
+      <input
+        type="url"
+        id="input-url"
+        placeholder="Cole o link do vídeo ou use a aba atual..."
+        spellcheck="false"
+        autocomplete="off"
+      >
+      <button type="button" class="btn-analyze" id="btn-analyze">Analisar</button>
+    </section>
+
+    <!-- Offline Banner -->
+    <section class="offline-banner hidden" id="offline-banner">
+      <div class="offline-info">
+        <strong>Modo direto ativo</strong>
+        <p>Downloads diretos HTML5, thumbnails e captura de frame funcionam agora. Para iniciar automaticamente sob demanda em qualquer site, execute <code>server\install-native-host.bat</code> (1 vez) ou abra <code>server\start-server.bat</code>.</p>
+      </div>
+      <button type="button" class="btn-secondary btn-compact" id="btn-reconnect">Reconectar</button>
+    </section>
+
+    <!-- Media Preview Card -->
+    <section class="media-card" id="media-card">
+      <div class="thumb-wrap">
+        <img id="preview-thumb" alt="" class="hidden">
+        <div class="thumb-placeholder" id="thumb-placeholder">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+            <polygon points="10 9 16 12 10 15 10 9"></polygon>
+          </svg>
+        </div>
+        <span class="duration-badge mono hidden" id="badge-duration">00:00</span>
+      </div>
+      <div class="media-meta">
+        <div class="media-title" id="preview-title">Carregando informações da aba...</div>
+        <div class="media-sub">
+          <span class="tag" id="preview-site">Página atual</span>
+          <span class="tag tag-res mono hidden" id="preview-max-res"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Detected Sources Strip -->
+    <section class="sources-strip hidden" id="sources-strip">
+      <div class="sources-header">
+        <label for="select-source">Fonte detectada</label>
+        <div class="sources-actions">
+          <button type="button" class="btn-text" id="btn-toggle-diag">Diagnóstico</button>
+          <button type="button" class="btn-text" id="btn-refresh-sources">Atualizar</button>
+        </div>
+      </div>
+      <select id="select-source"></select>
+      <div class="stream-hint hidden" id="stream-hint">
+        Dê play no vídeo por 1 segundo e clique em Atualizar para capturar o stream da aula.
+      </div>
+      <pre class="diag-box hidden mono" id="diag-box"></pre>
+    </section>
+
+    <!-- Mode Tabs -->
+    <nav class="mode-tabs" role="tablist" aria-label="Modo de download">
+      <button type="button" class="mode-tab active" data-mode="video_audio" role="tab" aria-selected="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="5" width="14" height="14" rx="2"></rect>
+          <polygon points="16 10 22 7 22 17 16 14 16 10"></polygon>
+        </svg>
+        <span>Vídeo + Áudio</span>
+      </button>
+      <button type="button" class="mode-tab" data-mode="audio" role="tab" aria-selected="false">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 18V5l12-2v13"></path>
+          <circle cx="6" cy="18" r="3"></circle>
+          <circle cx="18" cy="16" r="3"></circle>
+        </svg>
+        <span>Só Áudio</span>
+      </button>
+      <button type="button" class="mode-tab" data-mode="video_only" role="tab" aria-selected="false">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M11 5L6 9H2v6h4l5 4V5z"></path>
+          <line x1="23" y1="9" x2="17" y2="15"></line>
+          <line x1="17" y1="9" x2="23" y2="15"></line>
+        </svg>
+        <span>Só Vídeo</span>
+      </button>
+      <button type="button" class="mode-tab" data-mode="image" role="tab" aria-selected="false">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+          <circle cx="8.5" cy="8.5" r="1.5"></circle>
+          <polyline points="21 15 16 10 5 21"></polyline>
+        </svg>
+        <span>Imagem</span>
+      </button>
+    </nav>
+
+    <!-- Mode Controls Panels -->
+    <main class="panel-body">
+      <!-- Panel: Video + Audio -->
+      <div class="mode-panel active" id="panel-video_audio">
+        <div class="controls-grid">
+          <div class="field-group">
+            <label for="va-quality">Qualidade</label>
+            <select id="va-quality">
+              <option value="best">Melhor disponível</option>
+              <option value="2160">2160p (4K)</option>
+              <option value="1440">1440p</option>
+              <option value="1080">1080p (Full HD)</option>
+              <option value="720">720p (HD)</option>
+              <option value="480">480p</option>
+              <option value="360">360p</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="va-format">Formato</label>
+            <select id="va-format">
+              <option value="mp4">MP4 (H.264 / AAC)</option>
+              <option value="mkv">MKV (Original)</option>
+            </select>
+          </div>
+        </div>
+        <button type="button" class="btn-primary" id="btn-dl-va">Baixar vídeo + áudio</button>
+      </div>
+
+      <!-- Panel: Audio Only -->
+      <div class="mode-panel" id="panel-audio">
+        <div class="controls-grid">
+          <div class="field-group">
+            <label for="audio-format">Formato</label>
+            <select id="audio-format">
+              <option value="mp3">MP3</option>
+              <option value="m4a">M4A (AAC)</option>
+              <option value="wav">WAV (Sem perda)</option>
+              <option value="opus">Opus</option>
+            </select>
+          </div>
+          <div class="field-group" id="audio-bitrate-group">
+            <label for="audio-bitrate">Taxa de bits</label>
+            <select id="audio-bitrate">
+              <option value="320">320 kbps</option>
+              <option value="192" selected>192 kbps</option>
+              <option value="128">128 kbps</option>
+            </select>
+          </div>
+        </div>
+        <button type="button" class="btn-primary" id="btn-dl-audio">Baixar só áudio</button>
+      </div>
+
+      <!-- Panel: Video Only (Muted) -->
+      <div class="mode-panel" id="panel-video_only">
+        <div class="controls-grid">
+          <div class="field-group">
+            <label for="vo-quality">Qualidade</label>
+            <select id="vo-quality">
+              <option value="best">Melhor disponível</option>
+              <option value="2160">2160p (4K)</option>
+              <option value="1440">1440p</option>
+              <option value="1080">1080p (Full HD)</option>
+              <option value="720">720p (HD)</option>
+              <option value="480">480p</option>
+              <option value="360">360p</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="vo-format">Formato</label>
+            <select id="vo-format">
+              <option value="mp4">MP4</option>
+              <option value="webm">WebM</option>
+            </select>
+          </div>
+        </div>
+        <p class="helper-note">A trilha de áudio é removida automaticamente no arquivo final.</p>
+        <button type="button" class="btn-primary" id="btn-dl-vo">Baixar vídeo sem áudio</button>
+      </div>
+
+      <!-- Panel: Image (Frame + Thumbnail) -->
+      <div class="mode-panel" id="panel-image">
+        <div class="controls-grid">
+          <div class="field-group">
+            <label for="img-format">Formato da imagem</label>
+            <select id="img-format">
+              <option value="png">PNG (Sem perda)</option>
+              <option value="jpg">JPG (Leve)</option>
+              <option value="webp">WebP</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="img-timestamp">Tempo do frame (mm:ss)</label>
+            <input type="text" id="img-timestamp" class="mono" value="00:00" placeholder="00:00 ou segundos">
+          </div>
+        </div>
+        <div class="image-actions">
+          <button type="button" class="btn-primary" id="btn-capture-frame">Capturar frame atual</button>
+          <button type="button" class="btn-secondary" id="btn-dl-thumb">Baixar thumbnail</button>
+        </div>
+      </div>
+
+      <div class="feedback-bar hidden" id="feedback-bar" role="status"></div>
+    </main>
+
+    <!-- Active & Recent Downloads Queue -->
+    <section class="jobs-section hidden" id="jobs-section">
+      <div class="jobs-header">
+        <span>Downloads</span>
+        <button type="button" class="btn-text" id="btn-open-folder-head">Abrir pasta</button>
+      </div>
+      <ul class="jobs-list" id="jobs-list"></ul>
+    </section>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

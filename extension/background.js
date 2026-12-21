@@ -1,0 +1,672 @@
+/* Captur MV3 Background Service Worker: network media, headers, cookies & multi-frame scan */
+
+const MEDIA_EXT_RE = /\.(m3u8|mpd|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|opus)(\?|#|\/|$)/i;
+const STATIC_IGNORE_RE =
+  /\.(js|mjs|css|svg|png|jpg|jpeg|webp|gif|woff2?|ttf|eot|ico|vtt|srt|ts|m4s|key)(\?|#|$)/i;
+const EMBED_URL_RE =
+  /(player\.vimeo\.com\/video\/\d+|fast\.wistia\.(net|com)\/embed\/(iframe|medias)\/[a-zA-Z0-9]+|iframe\.mediadelivery\.net\/embed\/|iframe\.videodelivery\.net\/|customer-[a-z0-9]+\.cloudflarestream\.com\/.*\/iframe|youtube(-nocookie)?\.com\/embed\/|loom\.com\/embed\/|players\.brightcove\.net\/|play\.vidyard\.com\/|video\.gumlet\.io\/embed\/)/i;
+const KNOWN_STREAM_HOST_RE =
+  /(vimeo|vimeocdn|wistia|mediadelivery|cloudflarestream|videodelivery|mux\.com|b-cdn\.net|pandavideo|brightcove|vidyard|gumlet|jwplayer|cloudfront|akamai|fastly|learnworlds)/i;
+const ALLOWED_HEADERS = {
+  referer: "Referer",
+  origin: "Origin",
+  cookie: "Cookie",
+  authorization: "Authorization",
+  "user-agent": "User-Agent",
+};
+
+const MAX_ITEMS_PER_TAB = 35;
+const MAX_REQ_CACHE = 500;
+
+const tabMediaCache = new Map();
+const requestHeadersCache = new Map();
+
+function sessionKey(tabId) {
+  return `tabMedia_${tabId}`;
+}
+
+async function getTabMedia(tabId) {
+  if (tabMediaCache.has(tabId)) {
+    return tabMediaCache.get(tabId);
+  }
+  try {
+    const res = await chrome.storage.session.get(sessionKey(tabId));
+    const list = Array.isArray(res[sessionKey(tabId)]) ? res[sessionKey(tabId)] : [];
+    tabMediaCache.set(tabId, list);
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+async function saveTabMedia(tabId, list) {
+  tabMediaCache.set(tabId, list);
+  try {
+    await chrome.storage.session.set({ [sessionKey(tabId)]: list });
+  } catch {
+    // Ignore session storage errors
+  }
+  updateBadge(tabId, list.length);
+}
+
+function updateBadge(tabId, count) {
+  if (tabId < 0) return;
+  const text = count > 0 ? String(Math.min(count, 99)) : "";
+  chrome.action.setBadgeText({ tabId, text }).catch(() => {});
+  if (count > 0) {
+    chrome.action.setBadgeBackgroundColor({ tabId, color: "#2F7CF6" }).catch(() => {});
+  }
+}
+
+function normalizeDetectedUrl(rawUrl) {
+  const wistiaMatch = String(rawUrl || "").match(
+    /^https?:\/\/fast\.wistia\.(net|com)\/embed\/medias\/([a-zA-Z0-9]+)/i
+  );
+  if (wistiaMatch) {
+    return `https://fast.wistia.net/embed/iframe/${wistiaMatch[2]}`;
+  }
+  return rawUrl;
+}
+
+function shouldIgnoreUrl(url, resourceType = "") {
+  if (!url || !/^https?:\/\//i.test(url)) return true;
+  if (url.startsWith("http://127.0.0.1:9847")) return true;
+  if (resourceType !== "sub_frame" && STATIC_IGNORE_RE.test(url)) return true;
+  if (/googlevideo\.com\/videoplayback/i.test(url)) return true;
+  if (/[?&](range|sq|rn)=/i.test(url) && /segment|chunk|frag/i.test(url)) return true;
+  return false;
+}
+
+function classifyMedia(url, contentType, resourceType = "") {
+  const ct = (contentType || "").toLowerCase();
+  const normalizedUrl = normalizeDetectedUrl(url);
+
+  if (
+    /\.m3u8(\?|#|\/|$)/i.test(normalizedUrl) ||
+    (/(\/hls\/|manifest)/i.test(normalizedUrl) && /m3u8/i.test(normalizedUrl)) ||
+    ct.includes("mpegurl")
+  ) {
+    const looksMaster =
+      /(master|playlist|index|manifest|hls)/i.test(normalizedUrl) &&
+      !/(audio|a1_|_a\.m3u8)/i.test(normalizedUrl);
+    return {
+      url: normalizedUrl,
+      kind: "hls",
+      priority: looksMaster ? 100 : 85,
+      label: looksMaster ? "Stream HLS Principal (.m3u8)" : "Stream HLS (.m3u8)",
+    };
+  }
+  if (/\.mpd(\?|#|\/|$)/i.test(normalizedUrl) || ct.includes("dash+xml")) {
+    return { url: normalizedUrl, kind: "dash", priority: 95, label: "Stream DASH (.mpd)" };
+  }
+  if (
+    EMBED_URL_RE.test(normalizedUrl) ||
+    (resourceType === "sub_frame" && KNOWN_STREAM_HOST_RE.test(normalizedUrl) && /embed|player|video/i.test(normalizedUrl))
+  ) {
+    return { url: normalizedUrl, kind: "embed", priority: 90, label: "Player incorporado" };
+  }
+  if (/embed-ssl\.wistia\.com\/deliveries\/[a-zA-Z0-9]+\.bin/i.test(normalizedUrl)) {
+    return { url: normalizedUrl, kind: "video", priority: 80, label: "Vídeo Wistia (.bin)" };
+  }
+  if (ct.startsWith("video/") || /\.(mp4|webm|mov|m4v)(\?|#|\/|$)/i.test(normalizedUrl)) {
+    return { url: normalizedUrl, kind: "video", priority: 65, label: "Vídeo direto" };
+  }
+  if (ct.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|opus)(\?|#|\/|$)/i.test(normalizedUrl)) {
+    return { url: normalizedUrl, kind: "audio", priority: 40, label: "Áudio direto" };
+  }
+  return null;
+}
+
+function pruneReqCache() {
+  if (requestHeadersCache.size <= MAX_REQ_CACHE) return;
+  const entries = Array.from(requestHeadersCache.entries()).sort((a, b) => a[1].ts - b[1].ts);
+  const dropCount = entries.length - MAX_REQ_CACHE + 100;
+  for (let i = 0; i < dropCount; i += 1) {
+    requestHeadersCache.delete(entries[i][0]);
+  }
+}
+
+async function recordMedia(tabId, rawUrl, contentType, contentLength, resourceType, reqHeaders) {
+  if (tabId < 0 || shouldIgnoreUrl(rawUrl, resourceType)) return;
+  const info = classifyMedia(rawUrl, contentType, resourceType);
+  if (!info) return;
+  const url = info.url;
+
+  const list = await getTabMedia(tabId);
+  const existingIdx = list.findIndex((item) => item.url === url);
+  const sizeBytes = contentLength ? parseInt(contentLength, 10) : 0;
+
+  if (existingIdx >= 0) {
+    let changed = false;
+    if (sizeBytes > 0 && !list[existingIdx].sizeBytes) {
+      list[existingIdx].sizeBytes = sizeBytes;
+      changed = true;
+    }
+    if (reqHeaders && Object.keys(reqHeaders).length > 0 && !list[existingIdx].headers) {
+      list[existingIdx].headers = reqHeaders;
+      changed = true;
+    }
+    if (changed) {
+      await saveTabMedia(tabId, list);
+    }
+    return;
+  }
+
+  let shortName = info.label;
+  try {
+    const parsed = new URL(url);
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    shortName = parts.length
+      ? `${parsed.hostname} / ${decodeURIComponent(parts[parts.length - 1]).slice(0, 32)}`
+      : parsed.hostname;
+  } catch {
+    shortName = info.label;
+  }
+
+  const next = [
+    {
+      url,
+      kind: info.kind,
+      priority: info.priority,
+      label: info.label,
+      shortName,
+      contentType: contentType || "",
+      sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
+      headers: reqHeaders || undefined,
+      detectedAt: Date.now(),
+    },
+    ...list,
+  ]
+    .sort((a, b) => {
+      if ((b.priority || 0) !== (a.priority || 0)) return (b.priority || 0) - (a.priority || 0);
+      if ((b.sizeBytes || 0) !== (a.sizeBytes || 0)) return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+      return (b.detectedAt || 0) - (a.detectedAt || 0);
+    })
+    .slice(0, MAX_ITEMS_PER_TAB);
+
+  await saveTabMedia(tabId, next);
+}
+
+chrome.webRequest.onSendHeaders.addListener(
+  (details) => {
+    if (details.tabId < 0 || !details.requestHeaders) return;
+    if (shouldIgnoreUrl(details.url, details.type)) return;
+
+    const interesting =
+      MEDIA_EXT_RE.test(details.url) ||
+      EMBED_URL_RE.test(details.url) ||
+      KNOWN_STREAM_HOST_RE.test(details.url) ||
+      details.type === "xmlhttprequest" ||
+      details.type === "media" ||
+      details.type === "sub_frame";
+    if (!interesting) return;
+
+    const captured = {};
+    for (const h of details.requestHeaders) {
+      const canon = ALLOWED_HEADERS[(h.name || "").toLowerCase()];
+      if (canon && h.value) {
+        captured[canon] = h.value;
+      }
+    }
+    if (Object.keys(captured).length > 0) {
+      requestHeadersCache.set(details.requestId, { headers: captured, ts: Date.now() });
+      pruneReqCache();
+    }
+  },
+  { urls: ["<all_urls>"] },
+  ["requestHeaders", "extraHeaders"]
+);
+
+chrome.webRequest.onBeforeRequest.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    if (
+      MEDIA_EXT_RE.test(details.url) ||
+      EMBED_URL_RE.test(details.url) ||
+      (details.type === "sub_frame" && KNOWN_STREAM_HOST_RE.test(details.url))
+    ) {
+      const cached = requestHeadersCache.get(details.requestId);
+      recordMedia(details.tabId, details.url, "", 0, details.type, cached ? cached.headers : undefined);
+    }
+  },
+  { urls: ["<all_urls>"] }
+);
+
+chrome.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (details.tabId < 0 || !details.responseHeaders) return;
+    let contentType = "";
+    let contentLength = "";
+    for (const h of details.responseHeaders) {
+      const name = h.name.toLowerCase();
+      if (name === "content-type") contentType = h.value || "";
+      else if (name === "content-length") contentLength = h.value || "";
+    }
+    if (
+      /^(video|audio)\//i.test(contentType) ||
+      /mpegurl|dash\+xml/i.test(contentType) ||
+      MEDIA_EXT_RE.test(details.url) ||
+      EMBED_URL_RE.test(details.url)
+    ) {
+      const cached = requestHeadersCache.get(details.requestId);
+      requestHeadersCache.delete(details.requestId);
+      recordMedia(
+        details.tabId,
+        details.url,
+        contentType,
+        contentLength,
+        details.type,
+        cached ? cached.headers : undefined
+      );
+    }
+  },
+  { urls: ["<all_urls>"] },
+  ["responseHeaders"]
+);
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === "loading" && changeInfo.url) {
+    tabMediaCache.delete(tabId);
+    chrome.storage.session.remove(sessionKey(tabId)).catch(() => {});
+    updateBadge(tabId, 0);
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabMediaCache.delete(tabId);
+  chrome.storage.session.remove(sessionKey(tabId)).catch(() => {});
+});
+
+async function scanAllFrames(tabId) {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    func: () => {
+      const queryAllDeep = (root, selector) => {
+        const out = [];
+        const walk = (node) => {
+          if (!node || !node.querySelectorAll) return;
+          node.querySelectorAll(selector).forEach((el) => out.push(el));
+          node.querySelectorAll("*").forEach((el) => {
+            if (el.shadowRoot) walk(el.shadowRoot);
+          });
+        };
+        walk(root);
+        return out;
+      };
+
+      const getMeta = (selectors) => {
+        for (const sel of selectors) {
+          const el = document.querySelector(sel);
+          if (el) {
+            const val = el.getAttribute("content") || el.getAttribute("href");
+            if (val && val.trim()) return val.trim();
+          }
+        }
+        return "";
+      };
+
+      const media = [];
+      queryAllDeep(document, "video, audio").forEach((el, index) => {
+        const tag = el.tagName.toLowerCase();
+        const sources = [];
+        const cur = el.currentSrc || el.getAttribute("src") || "";
+        if (cur) sources.push(cur);
+        el.querySelectorAll("source").forEach((s) => {
+          const v = s.getAttribute("src");
+          if (v && !sources.includes(v)) sources.push(v);
+        });
+        const resolved = sources
+          .map((s) => {
+            try {
+              return new URL(s, location.href).href;
+            } catch {
+              return s;
+            }
+          })
+          .filter(Boolean);
+        const primary = resolved[0] || "";
+        const width = tag === "video" ? el.videoWidth || 0 : 0;
+        const height = tag === "video" ? el.videoHeight || 0 : 0;
+        if (!primary && width === 0 && height === 0) return;
+
+        let poster = "";
+        if (tag === "video" && el.poster) {
+          try {
+            poster = new URL(el.poster, location.href).href;
+          } catch {
+            poster = el.poster;
+          }
+        }
+        media.push({
+          index,
+          tag,
+          src: primary,
+          sources: resolved,
+          isBlob: primary.startsWith("blob:"),
+          poster,
+          duration: Number.isFinite(el.duration) ? el.duration : null,
+          currentTime: Number.isFinite(el.currentTime) ? el.currentTime : 0,
+          width,
+          height,
+          paused: Boolean(el.paused),
+          readyState: el.readyState || 0,
+          frameUrl: location.href,
+        });
+      });
+
+      const embeds = [];
+      const playerHostRe =
+        /vimeo|wistia|cloudflarestream|videodelivery|mediadelivery|mux|brightcove|vidyard|gumlet|pandavideo|loom|youtube|jwplayer|learnworlds/i;
+      queryAllDeep(document, "iframe[src]").forEach((iframe) => {
+        const rawSrc = iframe.getAttribute("src");
+        if (!rawSrc) return;
+        try {
+          const abs = new URL(rawSrc, location.href).href;
+          if (/^https?:\/\//i.test(abs) && (playerHostRe.test(abs) || /player|video|embed/i.test(abs))) {
+            embeds.push({ url: abs, title: iframe.getAttribute("title") || "", referer: location.href });
+          }
+        } catch {
+          // Ignore malformed iframe URLs
+        }
+      });
+
+      if (window.top !== window && /^https?:\/\//i.test(location.href)) {
+        if (media.some((m) => m.tag === "video") || playerHostRe.test(location.href)) {
+          embeds.push({
+            url: location.href,
+            title: document.title || "",
+            referer: document.referrer || location.href,
+          });
+        }
+      }
+
+      const perfMedia = [];
+      const perfRe =
+        /\.(m3u8|mpd|mp4|webm|mov|m4v)(\?|#|\/|$)|embed\/medias\/[a-zA-Z0-9]+|deliveries\/[a-zA-Z0-9]+\.bin|vimeocdn\.com\/.*\/(master|playlist)\.json|(cloudflarestream|videodelivery|mediadelivery|stream\.mux\.com|pandavideo)/i;
+      const staticRe = /\.(js|mjs|css|svg|png|jpg|jpeg|webp|gif|woff2?|ico|vtt|srt|ts|m4s|key)(\?|#|$)/i;
+      try {
+        const entries = performance.getEntriesByType("resource") || [];
+        for (const ent of entries) {
+          const u = ent && ent.name ? ent.name : "";
+          if (!/^https?:\/\//i.test(u) || staticRe.test(u)) continue;
+          if (perfRe.test(u)) {
+            perfMedia.push({ url: u, frameUrl: location.href });
+          }
+        }
+      } catch {
+        // Ignore performance timing errors
+      }
+
+      const title =
+        getMeta(['meta[property="og:title"]', 'meta[name="twitter:title"]']) ||
+        document.title ||
+        "";
+      const ogImage = getMeta([
+        'meta[property="og:image"]',
+        'meta[name="twitter:image"]',
+        'meta[property="og:image:url"]',
+      ]);
+
+      return {
+        isTop: window.top === window,
+        frameUrl: location.href,
+        title,
+        ogImage,
+        media,
+        embeds,
+        perfMedia,
+      };
+    },
+  });
+
+  const combined = {
+    ok: true,
+    title: "",
+    ogImage: "",
+    media: [],
+    embeds: [],
+    perfMedia: [],
+    diag: {
+      frameCount: 0,
+      videoCount: 0,
+      blobVideoCount: 0,
+      iframeHosts: [],
+      perfHitsCount: 0,
+    },
+  };
+
+  const iframeHosts = new Set();
+  for (const r of results || []) {
+    const val = r && r.result;
+    if (!val) continue;
+    combined.diag.frameCount += 1;
+    if (val.isTop) {
+      combined.title = val.title || combined.title;
+      combined.ogImage = val.ogImage || combined.ogImage;
+    }
+    if (Array.isArray(val.media)) {
+      combined.media.push(...val.media);
+      for (const m of val.media) {
+        if (m.tag === "video") {
+          combined.diag.videoCount += 1;
+          if (m.isBlob) combined.diag.blobVideoCount += 1;
+        }
+      }
+    }
+    if (Array.isArray(val.embeds)) {
+      combined.embeds.push(...val.embeds);
+      for (const emb of val.embeds) {
+        try {
+          iframeHosts.add(new URL(emb.url).hostname);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (Array.isArray(val.perfMedia)) {
+      combined.perfMedia.push(...val.perfMedia);
+    }
+  }
+  combined.diag.iframeHosts = Array.from(iframeHosts);
+  combined.diag.perfHitsCount = combined.perfMedia.length;
+  return combined;
+}
+
+async function captureFrameAllFrames(tabId, format = "png") {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    args: [format],
+    func: (fmt) => {
+      const queryAllDeep = (root, selector) => {
+        const out = [];
+        const walk = (node) => {
+          if (!node || !node.querySelectorAll) return;
+          node.querySelectorAll(selector).forEach((el) => out.push(el));
+          node.querySelectorAll("*").forEach((el) => {
+            if (el.shadowRoot) walk(el.shadowRoot);
+          });
+        };
+        walk(root);
+        return out;
+      };
+
+      const videos = queryAllDeep(document, "video").filter(
+        (v) => v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0
+      );
+      if (!videos.length) return null;
+
+      videos.sort((a, b) => {
+        if (a.paused !== b.paused) return a.paused ? 1 : -1;
+        return b.videoWidth * b.videoHeight - a.videoWidth * a.videoHeight;
+      });
+      const video = videos[0];
+      const width = video.videoWidth;
+      const height = video.videoHeight;
+      const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      const src = video.currentSrc || video.src || "";
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return { ok: false, tainted: true, currentTime, src, width, height };
+
+      try {
+        ctx.drawImage(video, 0, 0, width, height);
+        const f = String(fmt || "png").toLowerCase();
+        const mime =
+          f === "jpg" || f === "jpeg" ? "image/jpeg" : f === "webp" ? "image/webp" : "image/png";
+        const dataUrl = canvas.toDataURL(mime, 0.92);
+        return {
+          ok: true,
+          dataUrl,
+          format: mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : "png",
+          width,
+          height,
+          currentTime,
+          title: document.title || "frame",
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          tainted: true,
+          currentTime,
+          src,
+          width,
+          height,
+          error: err && err.name ? err.name : "SecurityError",
+        };
+      }
+    },
+  });
+
+  const frameResults = (results || []).map((r) => r && r.result).filter(Boolean);
+  const okResult = frameResults.find((r) => r.ok);
+  if (okResult) return okResult;
+  const taintedResult = frameResults.find((r) => r.tainted);
+  if (taintedResult) return taintedResult;
+  return { ok: false, noVideo: true, error: "Nenhum vídeo reproduzível encontrado nesta aba." };
+}
+
+async function getCookiesForUrls(urls) {
+  const uniqueUrls = Array.from(
+    new Set((Array.isArray(urls) ? urls : []).filter((u) => typeof u === "string" && /^https?:\/\//i.test(u)))
+  ).slice(0, 4);
+
+  const seen = new Set();
+  const cookies = [];
+  for (const url of uniqueUrls) {
+    try {
+      const found = await chrome.cookies.getAll({ url });
+      for (const c of found || []) {
+        const key = `${c.domain}|${c.path}|${c.name}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        cookies.push({
+          domain: c.domain,
+          path: c.path,
+          secure: Boolean(c.secure),
+          expirationDate: c.expirationDate || 0,
+          name: c.name,
+          value: c.value,
+        });
+      }
+    } catch {
+      // Ignore cookie errors for restricted URLs
+    }
+  }
+  return cookies;
+}
+
+const NATIVE_HOST_NAME = "com.captur.host";
+let ensureServerInflight = null;
+
+function sendNative(payload) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, payload, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message });
+        } else {
+          resolve(resp || { ok: false, error: "Resposta vazia do host nativo." });
+        }
+      });
+    } catch (err) {
+      resolve({ ok: false, error: err && err.message ? err.message : "Erro ao chamar host nativo." });
+    }
+  });
+}
+
+function ensureServerOnDemand() {
+  if (!ensureServerInflight) {
+    ensureServerInflight = sendNative({
+      action: "ensure_server",
+      port: 9847,
+      idle_timeout: 600,
+    }).finally(() => {
+      ensureServerInflight = null;
+    });
+  }
+  return ensureServerInflight;
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || typeof message !== "object") return false;
+
+  if (message.type === "ENSURE_SERVER") {
+    ensureServerOnDemand().then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (message.type === "STOP_SERVER") {
+    sendNative({ action: "shutdown_server", port: 9847 }).then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (message.type === "GET_TAB_MEDIA") {
+    getTabMedia(message.tabId).then((items) => {
+      sendResponse({ ok: true, items });
+    });
+    return true;
+  }
+
+  if (message.type === "SCAN_ALL_FRAMES") {
+    scanAllFrames(message.tabId)
+      .then((data) => sendResponse(data))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "CAPTURE_FRAME_ALL_FRAMES") {
+    captureFrameAllFrames(message.tabId, message.format)
+      .then((data) => sendResponse(data))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "GET_COOKIES_FOR_URLS") {
+    getCookiesForUrls(message.urls)
+      .then((cookies) => sendResponse({ ok: true, cookies }))
+      .catch(() => sendResponse({ ok: true, cookies: [] }));
+    return true;
+  }
+
+  if (message.type === "DOWNLOAD_DIRECT") {
+    const opts = {
+      url: message.url,
+      saveAs: Boolean(message.saveAs),
+    };
+    if (message.filename) {
+      opts.filename = message.filename;
+    }
+    chrome.downloads.download(opts, (downloadId) => {
+      if (chrome.runtime.lastError) {
+        sendResponse({ ok: false, error: chrome.runtime.lastError.message });
+      } else {
+        sendResponse({ ok: true, downloadId });
+      }
+    });
+    return true;
+  }
+
+  return false;
+});

@@ -1,0 +1,21 @@
+# Python virtual environment & caches
+server/.venv/
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Bundled / runtime binaries & downloaded media
+server/bin/
+server/downloads/
+server/.captur_tmp_*/
+
+# Local machine state & logs
+server/com.captur.host.json
+server/config.json
+server/captur_server.log
+cookies.txt
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
