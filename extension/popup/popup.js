@@ -10,6 +10,7 @@ const MODE_LABELS = {
   video_only: "Só Vídeo",
   thumbnail: "Thumbnail",
   frame: "Frame",
+  transcribe: "Transcrição",
 };
 
 const state = {
@@ -19,12 +20,15 @@ const state = {
   activeTabTitle: "",
   pageScan: null,
   sniffedMedia: [],
+  tabSubtitles: [],
   analyzedInfo: null,
   selectedSourceUrl: "",
   selectedSourceKind: "page",
   sourceMetaByUrl: new Map(),
   pollTimer: null,
   saveAsDirect: false,
+  geminiConfigured: false,
+  geminiModel: "gemini-2.5-flash",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -138,6 +142,87 @@ async function apiFetch(path, options = {}) {
   }
 }
 
+function ensureSelectHasOption(sel, modelId) {
+  if (!modelId) return;
+  const exists = Array.from(sel.options).some((o) => o.value === modelId);
+  if (!exists) {
+    const opt = document.createElement("option");
+    opt.value = modelId;
+    opt.textContent = modelId;
+    sel.appendChild(opt);
+  }
+  sel.value = modelId;
+}
+
+function populateGeminiModelSelects(models, preferredId) {
+  if (!Array.isArray(models) || !models.length) return;
+  const selects = [$("select-default-gemini-model"), $("tr-model")];
+  for (const sel of selects) {
+    sel.innerHTML = "";
+    for (const m of models) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.display_name && m.display_name !== m.id ? `${m.display_name} (${m.id})` : m.id;
+      sel.appendChild(opt);
+    }
+  }
+
+  const chosen = models.some((m) => m.id === preferredId) ? preferredId : models[0].id;
+  state.geminiModel = chosen;
+  $("select-default-gemini-model").value = chosen;
+  $("tr-model").value = chosen;
+
+  if (preferredId && chosen !== preferredId && state.serverOnline) {
+    apiFetch("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({ gemini_model: chosen }),
+    }).catch(() => {});
+  }
+}
+
+async function loadLiveGeminiModels(silent = true) {
+  if (!state.serverOnline || !state.geminiConfigured) return;
+  const btn = $("btn-refresh-models");
+  if (btn && !silent) btn.textContent = "Buscando...";
+  try {
+    const res = await apiFetch("/api/gemini-models", { timeoutMs: 15000 });
+    if (res && Array.isArray(res.models) && res.models.length) {
+      populateGeminiModelSelects(res.models, res.selected || state.geminiModel);
+      if (!silent) {
+        setFeedback(`${res.models.length} modelos disponíveis carregados da sua conta.`, "success");
+      }
+    } else if (!silent) {
+      setFeedback("Nenhum modelo compatível retornado pela API.", "error");
+    }
+  } catch (err) {
+    if (!silent) setFeedback(err.message, "error");
+  } finally {
+    if (btn) btn.textContent = "Atualizar";
+  }
+}
+
+function applyGeminiSettingsUI(data) {
+  const configured = Boolean(data.gemini_api_key_set ?? data.gemini_configured);
+  state.geminiConfigured = configured;
+  if (data.gemini_model) {
+    state.geminiModel = data.gemini_model;
+    ensureSelectHasOption($("select-default-gemini-model"), data.gemini_model);
+    ensureSelectHasOption($("tr-model"), data.gemini_model);
+  }
+
+  const badge = $("gemini-key-badge");
+  if (configured) {
+    badge.textContent = data.gemini_api_key_masked
+      ? `Configurada (${data.gemini_api_key_masked})`
+      : "Configurada";
+    badge.classList.add("set");
+  } else {
+    badge.textContent = "Não configurada";
+    badge.classList.remove("set");
+  }
+  $("tr-key-alert").classList.toggle("hidden", configured);
+}
+
 function applyServerOnlineUI(data) {
   const pill = $("server-status");
   const statusText = $("status-text");
@@ -156,6 +241,7 @@ function applyServerOnlineUI(data) {
   if (data.download_dir) {
     $("input-download-dir").value = data.download_dir;
   }
+  applyGeminiSettingsUI(data);
 }
 
 function applyServerOfflineUI() {
@@ -455,6 +541,20 @@ async function fetchTabMediaAndFrames() {
     state.sniffedMedia = [];
   }
 
+  try {
+    const subResp = await chrome.runtime.sendMessage({
+      type: "GET_TAB_SUBTITLES",
+      tabId: state.activeTabId,
+    });
+    state.tabSubtitles = subResp && Array.isArray(subResp.items) ? subResp.items : [];
+  } catch {
+    state.tabSubtitles = [];
+  }
+  const subBadge = $("tr-sub-badge");
+  if (subBadge) {
+    subBadge.textContent = state.tabSubtitles.length ? `(${state.tabSubtitles.length} detectada)` : "";
+  }
+
   if (/^https?:\/\//i.test(state.activeTabUrl)) {
     let scan = null;
     try {
@@ -499,7 +599,21 @@ async function scanActiveTab() {
     state.activeTabUrl = tab.url || "";
     state.activeTabTitle = tab.title || "";
 
-    if (/^https?:\/\//i.test(state.activeTabUrl)) {
+    try {
+    const subResp = await chrome.runtime.sendMessage({
+      type: "GET_TAB_SUBTITLES",
+      tabId: state.activeTabId,
+    });
+    state.tabSubtitles = subResp && Array.isArray(subResp.items) ? subResp.items : [];
+  } catch {
+    state.tabSubtitles = [];
+  }
+  const subBadge = $("tr-sub-badge");
+  if (subBadge) {
+    subBadge.textContent = state.tabSubtitles.length ? `(${state.tabSubtitles.length} detectada)` : "";
+  }
+
+  if (/^https?:\/\//i.test(state.activeTabUrl)) {
       $("input-url").value = state.activeTabUrl;
       updatePreviewCard({
         title: state.activeTabTitle || state.activeTabUrl,
@@ -896,6 +1010,50 @@ async function handleThumbnailDownload() {
   );
 }
 
+async function handleTranscribe() {
+  const target = getEffectiveTarget();
+  if (!/^https?:\/\//i.test(target.url)) {
+    setFeedback("Informe uma URL válida para transcrever.", "error");
+    return;
+  }
+  setFeedback("");
+
+  if (!(await ensureServerBeforeAction())) {
+    setFeedback(
+      "Para transcrever com o Gemini, execute server\\install-native-host.bat (1 vez) ou server\\start-server.bat.",
+      "error"
+    );
+    return;
+  }
+
+  const useSubtitles = $("chk-tr-subtitles").checked;
+  const firstSub = state.tabSubtitles[0];
+  if (!state.geminiConfigured && !(useSubtitles && firstSub)) {
+    $("tr-key-alert").classList.remove("hidden");
+    $("settings-panel").classList.remove("hidden");
+    $("input-gemini-key").focus();
+    setFeedback("Configure sua chave da API do Gemini nas configurações acima.", "error");
+    return;
+  }
+
+  try {
+    await startServerDownload({
+      url: target.url,
+      headers: target.headers,
+      mode: "transcribe",
+      format: $("tr-format").value,
+      style: $("tr-style").value,
+      model: $("tr-model").value,
+      language: $("tr-language").value,
+      prefer_subtitles: useSubtitles,
+      subtitle_url: firstSub ? firstSub.url : undefined,
+      subtitle_headers: firstSub ? firstSub.headers : undefined,
+    });
+  } catch (err) {
+    setFeedback(err.message, "error");
+  }
+}
+
 function renderJobs(jobs) {
   const section = $("jobs-section");
   const list = $("jobs-list");
@@ -949,7 +1107,7 @@ function renderJobs(jobs) {
     } else if (job.status === "cancelled") {
       statusSpan.textContent = "Cancelado";
     } else if (job.status === "processing") {
-      statusSpan.textContent = "Processando mídia...";
+      statusSpan.textContent = job.stage || "Processando mídia...";
     } else if (job.status === "queued") {
       statusSpan.textContent = "Na fila...";
     } else {
@@ -1059,6 +1217,11 @@ function setupModeTabs() {
     $("audio-bitrate").disabled = isWav;
     $("audio-bitrate-group").style.opacity = isWav ? "0.5" : "1";
   });
+
+  $("tr-format").addEventListener("change", (e) => {
+    const ext = e.target.value === "md" ? ".MD" : ".TXT";
+    $("btn-dl-transcribe").textContent = `Transcrever para ${ext}`;
+  });
 }
 
 async function loadSettings() {
@@ -1096,6 +1259,58 @@ async function loadSettings() {
     } catch (err) {
       $("settings-msg").textContent = err.message;
     }
+  });
+
+  $("btn-save-gemini-key").addEventListener("click", async () => {
+    if (!(await ensureServerBeforeAction())) {
+      $("settings-msg").textContent = "Servidor offline.";
+      return;
+    }
+    const keyVal = $("input-gemini-key").value.trim();
+    try {
+      const res = await apiFetch("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({
+          gemini_api_key: keyVal,
+          gemini_model: $("select-default-gemini-model").value,
+        }),
+      });
+      applyGeminiSettingsUI(res);
+      $("input-gemini-key").value = "";
+      $("settings-msg").textContent = res.gemini_api_key_set ? "Chave salva!" : "Chave removida.";
+      if (res.gemini_api_key_set) {
+        loadLiveGeminiModels(true);
+      }
+    } catch (err) {
+      $("settings-msg").textContent = err.message;
+    }
+  });
+
+  $("select-default-gemini-model").addEventListener("change", async (e) => {
+    if (!state.serverOnline) return;
+    try {
+      const res = await apiFetch("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({ gemini_model: e.target.value }),
+      });
+      applyGeminiSettingsUI(res);
+      $("settings-msg").textContent = "Modelo salvo!";
+    } catch (err) {
+      $("settings-msg").textContent = err.message;
+    }
+  });
+
+  $("btn-open-gemini-settings").addEventListener("click", () => {
+    $("settings-panel").classList.remove("hidden");
+    $("input-gemini-key").focus();
+  });
+
+  $("btn-refresh-models").addEventListener("click", async () => {
+    if (!(await ensureServerBeforeAction())) {
+      setFeedback("Servidor local offline.", "error");
+      return;
+    }
+    loadLiveGeminiModels(false);
   });
 
   $("btn-open-base-folder").addEventListener("click", () => {
@@ -1167,8 +1382,18 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("btn-dl-vo").addEventListener("click", handleVideoOnlyDownload);
   $("btn-capture-frame").addEventListener("click", handleCaptureFrame);
   $("btn-dl-thumb").addEventListener("click", handleThumbnailDownload);
+  $("btn-dl-transcribe").addEventListener("click", handleTranscribe);
 
   if (state.serverOnline) {
+    try {
+      const cfg = await apiFetch("/api/settings", { timeoutMs: 2500 });
+      applyGeminiSettingsUI(cfg);
+      if (state.geminiConfigured) {
+        loadLiveGeminiModels(true);
+      }
+    } catch {
+      // ignore
+    }
     await refreshJobs();
     const jobsRes = await apiFetch("/api/jobs").catch(() => ({ jobs: [] }));
     if ((jobsRes.jobs || []).some((j) => ["queued", "downloading", "processing"].includes(j.status))) {

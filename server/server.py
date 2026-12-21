@@ -20,10 +20,14 @@ from downloader import (
     analyze_url,
     get_download_dir,
     get_ffmpeg_path,
-    set_download_dir,
+    get_gemini_api_key,
+    get_gemini_model,
+    get_settings_public,
+    list_available_gemini_models,
+    update_settings,
 )
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9847
 
@@ -165,6 +169,8 @@ class CapturHandler(BaseHTTPRequestHandler):
                     "download_dir": str(get_download_dir()),
                     "idle_timeout": idle_t,
                     "on_demand": idle_t > 0,
+                    "gemini_configured": bool(get_gemini_api_key()),
+                    "gemini_model": get_gemini_model(),
                 },
                 origin,
             )
@@ -184,7 +190,21 @@ class CapturHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/settings":
-            self._send_json(200, {"ok": True, "download_dir": str(get_download_dir())}, origin)
+            self._send_json(200, {"ok": True, **get_settings_public()}, origin)
+            return
+
+        if path == "/api/gemini-models":
+            try:
+                models = list_available_gemini_models()
+                self._send_json(
+                    200,
+                    {"ok": True, "models": models, "selected": get_gemini_model()},
+                    origin,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)}, origin)
+            except Exception as exc:
+                self._send_json(422, {"ok": False, "error": str(exc)}, origin)
             return
 
         self._send_json(404, {"ok": False, "error": "Rota não encontrada."}, origin)
@@ -233,8 +253,8 @@ class CapturHandler(BaseHTTPRequestHandler):
 
         if path == "/api/settings":
             try:
-                updated = set_download_dir(str(body.get("download_dir") or ""))
-                self._send_json(200, {"ok": True, "download_dir": str(updated)}, origin)
+                updated = update_settings(body)
+                self._send_json(200, {"ok": True, **updated}, origin)
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)}, origin)
             return

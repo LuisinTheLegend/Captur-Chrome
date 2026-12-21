@@ -18,6 +18,15 @@ from typing import Any
 
 import yt_dlp
 
+from transcriber import (
+    DEFAULT_GEMINI_MODEL,
+    clean_subtitle_text,
+    format_transcript_document,
+    is_valid_model_id,
+    list_gemini_models,
+    transcribe_audio_with_gemini,
+)
+
 try:
     import imageio_ffmpeg
 except ImportError:  # pragma: no cover
@@ -97,74 +106,180 @@ def unique_filepath(directory: Path, stem: str, ext: str) -> Path:
         idx += 1
 
 
+def get_user_data_dir() -> Path:
+    """Return user-writable data directory for Captur (%LOCALAPPDATA%\\Captur on Windows)."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        candidate = base / "Captur"
+    else:
+        candidate = Path.home() / ".captur"
+    if _is_dir_writable(candidate):
+        return candidate
+    return Path(tempfile.gettempdir()) / "Captur"
+
+
+def get_config_path() -> Path:
+    """Return config.json path (supports CAPTUR_CONFIG_PATH override for isolated tests)."""
+    override = os.environ.get("CAPTUR_CONFIG_PATH", "").strip()
+    if override:
+        return Path(override)
+    return get_user_data_dir() / "config.json"
+
+
+def _is_dir_writable(path: Path) -> bool:
+    """Verify a directory exists (or can be created) and allows creating files."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".captur_probe_{uuid.uuid4().hex[:6]}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 def get_ffmpeg_path() -> str | None:
-    """Resolve an executable named ffmpeg.exe, copying from imageio-ffmpeg if needed."""
+    """Resolve an executable named ffmpeg.exe, copying to user-writable dir if needed."""
     system_ffmpeg = shutil.which("ffmpeg")
     if system_ffmpeg:
         return system_ffmpeg
 
-    local_ffmpeg = BIN_DIR / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    local_ffmpeg = BIN_DIR / exe_name
     if local_ffmpeg.exists():
         return str(local_ffmpeg)
+
+    user_ffmpeg = get_user_data_dir() / "bin" / exe_name
+    if user_ffmpeg.exists():
+        return str(user_ffmpeg)
 
     if imageio_ffmpeg is not None:
         try:
             bundled = Path(imageio_ffmpeg.get_ffmpeg_exe())
             if bundled.exists():
-                BIN_DIR.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(bundled, local_ffmpeg)
-                return str(local_ffmpeg)
+                target = local_ffmpeg if _is_dir_writable(BIN_DIR) else user_ffmpeg
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(bundled, target)
+                return str(target)
         except Exception:
             pass
     return None
 
 
 def load_config() -> dict[str, Any]:
-    """Load persisted server settings."""
-    if CONFIG_PATH.exists():
-        try:
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
+    """Load persisted server settings (migrating seamlessly from legacy server/config.json)."""
+    for path in (get_config_path(), CONFIG_PATH):
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
     return {}
 
 
 def save_config(cfg: dict[str, Any]) -> None:
-    """Persist server settings to config.json."""
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    """Persist server settings to user-writable config.json."""
+    cfg_path = get_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def get_download_dir() -> Path:
-    """Return configured download directory, falling back if Downloads is locked."""
+    """Return a genuinely writable download directory, falling back if Downloads is locked."""
     cfg = load_config()
     raw = cfg.get("download_dir")
-    candidates = [Path(raw).expanduser()] if raw else [
+    candidates: list[Path] = []
+    if raw:
+        candidates.append(Path(raw).expanduser())
+    candidates.extend([
         DEFAULT_DOWNLOAD_DIR,
         Path.home() / "Videos" / "Captur",
+        Path.home() / "Documents" / "Captur",
+        get_user_data_dir() / "downloads",
         SERVER_DIR / "downloads",
-    ]
-    last_err: Exception | None = None
+    ])
     for path in candidates:
-        try:
-            path.mkdir(parents=True, exist_ok=True)
+        if _is_dir_writable(path):
             return path
-        except OSError as exc:
-            last_err = exc
-    raise last_err or PermissionError("Não foi possível criar a pasta de downloads.")
+    raise PermissionError("Não foi possível encontrar uma pasta com permissão de escrita.")
 
 
 def set_download_dir(new_dir: str) -> Path:
-    """Validate, create, and persist a new download directory."""
+    """Validate, verify writability, create, and persist a new download directory."""
     if not new_dir or not str(new_dir).strip():
         raise ValueError("Informe um caminho de pasta válido.")
     path = Path(str(new_dir).strip()).expanduser().resolve()
-    path.mkdir(parents=True, exist_ok=True)
+    if not _is_dir_writable(path):
+        raise PermissionError(
+            "Sem permissão de escrita nesta pasta. Escolha outra pasta (ex.: Vídeos\\Captur ou Documentos\\Captur)."
+        )
     cfg = load_config()
     cfg["download_dir"] = str(path)
     save_config(cfg)
     return path
+
+
+def get_gemini_api_key() -> str:
+    """Return configured Gemini API key from config.json or GEMINI_API_KEY env var."""
+    cfg = load_config()
+    key = str(cfg.get("gemini_api_key") or "").strip()
+    if key:
+        return key
+    return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
+def get_gemini_model() -> str:
+    cfg = load_config()
+    model = str(cfg.get("gemini_model") or "").strip()
+    return model if is_valid_model_id(model) else DEFAULT_GEMINI_MODEL
+
+
+def list_available_gemini_models() -> list[dict[str, str]]:
+    """Query live Gemini models for the configured API key."""
+    return list_gemini_models(get_gemini_api_key())
+
+
+def _mask_api_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 8:
+        return "****"
+    return f"{key[:4]}...{key[-4:]}"
+
+
+def get_settings_public() -> dict[str, Any]:
+    """Return public server settings without exposing the raw Gemini API key."""
+    key = get_gemini_api_key()
+    return {
+        "download_dir": str(get_download_dir()),
+        "gemini_model": get_gemini_model(),
+        "gemini_api_key_set": bool(key),
+        "gemini_api_key_masked": _mask_api_key(key),
+    }
+
+
+def update_settings(data: dict[str, Any]) -> dict[str, Any]:
+    """Update persisted server settings safely."""
+    if "download_dir" in data and str(data.get("download_dir") or "").strip():
+        set_download_dir(str(data["download_dir"]))
+
+    cfg = load_config()
+    if "gemini_api_key" in data:
+        raw_key = str(data.get("gemini_api_key") or "").strip()
+        if raw_key:
+            cfg["gemini_api_key"] = raw_key
+        else:
+            cfg.pop("gemini_api_key", None)
+
+    if "gemini_model" in data:
+        raw_model = str(data.get("gemini_model") or "").strip()
+        if is_valid_model_id(raw_model):
+            cfg["gemini_model"] = raw_model
+
+    save_config(cfg)
+    return get_settings_public()
 
 
 def _sanitize_headers(
@@ -449,7 +564,7 @@ class DownloadManager:
 
     def start_job(self, payload: dict[str, Any]) -> dict[str, Any]:
         mode = str(payload.get("mode") or "video_audio").strip()
-        if mode not in ("video_audio", "audio", "video_only", "thumbnail", "frame"):
+        if mode not in ("video_audio", "audio", "video_only", "thumbnail", "frame", "transcribe"):
             raise ValueError(f"Modo inválido: {mode}")
 
         url = validate_url(str(payload.get("url") or ""))
@@ -461,6 +576,7 @@ class DownloadManager:
             "mode": mode,
             "title": str(payload.get("title") or "").strip() or "Preparando...",
             "status": "queued",
+            "stage": "",
             "percent": 0.0,
             "speed": "",
             "eta": "",
@@ -515,6 +631,8 @@ class DownloadManager:
                 final_path = self._download_video_only(job_id, payload, out_dir, ffmpeg_path, headers, cancel_event)
             elif mode == "thumbnail":
                 final_path = self._download_thumbnail(job_id, payload, out_dir, ffmpeg_path, headers, cancel_event)
+            elif mode == "transcribe":
+                final_path = self._transcribe_media(job_id, payload, out_dir, ffmpeg_path, headers, cancel_event)
             else:
                 final_path = self._capture_frame(job_id, payload, out_dir, ffmpeg_path, headers, cancel_event)
 
@@ -961,3 +1079,144 @@ class DownloadManager:
         if res.returncode != 0 or not final_path.exists() or final_path.stat().st_size == 0:
             raise RuntimeError(f"Falha ao capturar frame do vídeo: {res.stderr[-300:]}")
         return final_path
+
+    def _transcribe_media(
+        self,
+        job_id: str,
+        payload: dict[str, Any],
+        out_dir: Path,
+        ffmpeg_path: str,
+        headers: dict[str, str],
+        cancel_event: threading.Event,
+    ) -> Path:
+        url = validate_url(str(payload["url"]))
+        fmt = "md" if str(payload.get("format") or "txt").strip().lower() == "md" else "txt"
+        style = str(payload.get("style") or "clean").strip().lower()
+        if style not in ("clean", "timestamps", "summary"):
+            style = "clean"
+        language = str(payload.get("language") or "pt-BR").strip()
+        if language not in ("pt-BR", "auto", "en"):
+            language = "pt-BR"
+        raw_model = str(payload.get("model") or "").strip()
+        model = raw_model if is_valid_model_id(raw_model) else get_gemini_model()
+        prefer_subtitles = bool(payload.get("prefer_subtitles"))
+        subtitle_url = str(payload.get("subtitle_url") or "").strip()
+        cookies = payload.get("cookies")
+
+        # Path A: optional ready subtitle (.vtt/.srt) without calling Gemini API
+        if prefer_subtitles and subtitle_url:
+            try:
+                clean_sub_url = validate_url(subtitle_url)
+                self._update_job(
+                    job_id,
+                    status="processing",
+                    stage="Baixando legenda pronta...",
+                    percent=40.0,
+                )
+                sub_headers = _sanitize_headers(
+                    payload.get("subtitle_headers"),
+                    referer=headers.get("Referer"),
+                    user_agent=headers.get("User-Agent"),
+                )
+                if "Cookie" not in sub_headers and cookies:
+                    c_str = _cookies_to_header_for_url(cookies, clean_sub_url)
+                    if c_str:
+                        sub_headers["Cookie"] = c_str
+                req = urllib.request.Request(clean_sub_url, headers=sub_headers)
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    raw_sub = resp.read().decode("utf-8", errors="replace")
+                cleaned_sub = clean_subtitle_text(raw_sub)
+                if cleaned_sub:
+                    resolved_title = _resolve_title("", payload.get("title"), fallback="transcricao")
+                    doc = format_transcript_document(
+                        title=resolved_title,
+                        source_url=url,
+                        text=cleaned_sub,
+                        fmt=fmt,
+                        model_label="Legenda da página (.vtt/.srt)",
+                    )
+                    final_path = unique_filepath(out_dir, sanitize_filename(resolved_title), fmt)
+                    final_path.write_text(doc, encoding="utf-8")
+                    return final_path
+            except Exception:
+                pass
+
+        # Path B: download audio temporarily -> transcribe with Gemini API -> delete temp audio
+        api_key = get_gemini_api_key()
+        if not api_key:
+            raise ValueError(
+                "Configure sua chave da API do Gemini em Configurações (⚙) antes de transcrever."
+            )
+
+        tmp_dir = out_dir / f".captur_tmp_{job_id}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        cookie_path = _write_cookiefile(cookies, tmp_dir)
+        progress_hook, pp_hook, recorded = self._make_hooks(job_id, cancel_event)
+
+        def scaled_hook(d: dict[str, Any]) -> None:
+            progress_hook(d)
+            if d.get("status") == "downloading":
+                job_now = self.get_job(job_id) or {}
+                raw_pct = float(job_now.get("percent") or 0.0)
+                self._update_job(
+                    job_id,
+                    percent=round(min(40.0, raw_pct * 0.4), 1),
+                    stage="Baixando áudio temporário...",
+                )
+
+        ydl_opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "format": "bestaudio/best",
+            "ffmpeg_location": str(Path(ffmpeg_path).parent),
+            "outtmpl": str(tmp_dir / "%(title).100s.%(ext)s"),
+            "windowsfilenames": True,
+            "http_headers": _headers_without_cookie(headers, bool(cookie_path)),
+            "progress_hooks": [scaled_hook],
+            "postprocessor_hooks": [pp_hook],
+        }
+        if cookie_path:
+            ydl_opts["cookiefile"] = str(cookie_path)
+
+        try:
+            self._update_job(job_id, status="downloading", stage="Baixando áudio temporário...", percent=5.0)
+            title, downloaded_audio = self._extract_title_and_run(url, ydl_opts, tmp_dir, recorded)
+            if cancel_event.is_set():
+                raise DownloadCancelled()
+
+            resolved_title = _resolve_title(title, payload.get("title"), fallback="transcricao")
+            self._update_job(job_id, status="processing", title=resolved_title, percent=42.0)
+
+            def on_progress(pct: float, stage: str) -> None:
+                self._update_job(job_id, status="processing", percent=round(pct, 1), stage=stage)
+
+            def check_cancel() -> None:
+                if cancel_event.is_set():
+                    raise DownloadCancelled()
+
+            transcript_text = transcribe_audio_with_gemini(
+                audio_path=downloaded_audio,
+                ffmpeg_path=ffmpeg_path,
+                tmp_dir=tmp_dir,
+                api_key=api_key,
+                model=model,
+                style=style,
+                language=language,
+                title=resolved_title,
+                progress_cb=on_progress,
+                cancel_check=check_cancel,
+            )
+
+            doc = format_transcript_document(
+                title=resolved_title,
+                source_url=url,
+                text=transcript_text,
+                fmt=fmt,
+                model_label=f"Google Gemini ({model})",
+            )
+            final_path = unique_filepath(out_dir, sanitize_filename(resolved_title), fmt)
+            final_path.write_text(doc, encoding="utf-8")
+            return final_path
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)

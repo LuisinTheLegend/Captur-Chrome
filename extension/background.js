@@ -1,6 +1,7 @@
 /* Captur MV3 Background Service Worker: network media, headers, cookies & multi-frame scan */
 
 const MEDIA_EXT_RE = /\.(m3u8|mpd|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|opus)(\?|#|\/|$)/i;
+const SUBTITLE_EXT_RE = /\.(vtt|srt)(\?|#|$)/i;
 const STATIC_IGNORE_RE =
   /\.(js|mjs|css|svg|png|jpg|jpeg|webp|gif|woff2?|ttf|eot|ico|vtt|srt|ts|m4s|key)(\?|#|$)/i;
 const EMBED_URL_RE =
@@ -19,7 +20,39 @@ const MAX_ITEMS_PER_TAB = 35;
 const MAX_REQ_CACHE = 500;
 
 const tabMediaCache = new Map();
+const tabSubtitlesCache = new Map();
 const requestHeadersCache = new Map();
+
+function subSessionKey(tabId) {
+  return `tabSubtitles_${tabId}`;
+}
+
+async function getTabSubtitles(tabId) {
+  if (tabSubtitlesCache.has(tabId)) {
+    return tabSubtitlesCache.get(tabId);
+  }
+  try {
+    const res = await chrome.storage.session.get(subSessionKey(tabId));
+    const list = Array.isArray(res[subSessionKey(tabId)]) ? res[subSessionKey(tabId)] : [];
+    tabSubtitlesCache.set(tabId, list);
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+async function recordSubtitle(tabId, url, reqHeaders) {
+  if (tabId < 0 || !url || !/^https?:\/\//i.test(url)) return;
+  const list = await getTabSubtitles(tabId);
+  if (list.some((item) => item.url === url)) return;
+  const next = [{ url, headers: reqHeaders || undefined, detectedAt: Date.now() }, ...list].slice(0, 10);
+  tabSubtitlesCache.set(tabId, next);
+  try {
+    await chrome.storage.session.set({ [subSessionKey(tabId)]: next });
+  } catch {
+    // Ignore session storage errors
+  }
+}
 
 function sessionKey(tabId) {
   return `tabMedia_${tabId}`;
@@ -194,6 +227,7 @@ chrome.webRequest.onSendHeaders.addListener(
 
     const interesting =
       MEDIA_EXT_RE.test(details.url) ||
+      SUBTITLE_EXT_RE.test(details.url) ||
       EMBED_URL_RE.test(details.url) ||
       KNOWN_STREAM_HOST_RE.test(details.url) ||
       details.type === "xmlhttprequest" ||
@@ -220,6 +254,11 @@ chrome.webRequest.onSendHeaders.addListener(
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0) return;
+    if (SUBTITLE_EXT_RE.test(details.url)) {
+      const cached = requestHeadersCache.get(details.requestId);
+      recordSubtitle(details.tabId, details.url, cached ? cached.headers : undefined);
+      return;
+    }
     if (
       MEDIA_EXT_RE.test(details.url) ||
       EMBED_URL_RE.test(details.url) ||
@@ -241,6 +280,12 @@ chrome.webRequest.onHeadersReceived.addListener(
       const name = h.name.toLowerCase();
       if (name === "content-type") contentType = h.value || "";
       else if (name === "content-length") contentLength = h.value || "";
+    }
+    if (SUBTITLE_EXT_RE.test(details.url) || /text\/vtt|application\/x-subrip/i.test(contentType)) {
+      const cached = requestHeadersCache.get(details.requestId);
+      requestHeadersCache.delete(details.requestId);
+      recordSubtitle(details.tabId, details.url, cached ? cached.headers : undefined);
+      return;
     }
     if (
       /^(video|audio)\//i.test(contentType) ||
@@ -267,14 +312,16 @@ chrome.webRequest.onHeadersReceived.addListener(
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading" && changeInfo.url) {
     tabMediaCache.delete(tabId);
-    chrome.storage.session.remove(sessionKey(tabId)).catch(() => {});
+    tabSubtitlesCache.delete(tabId);
+    chrome.storage.session.remove([sessionKey(tabId), subSessionKey(tabId)]).catch(() => {});
     updateBadge(tabId, 0);
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMediaCache.delete(tabId);
-  chrome.storage.session.remove(sessionKey(tabId)).catch(() => {});
+  tabSubtitlesCache.delete(tabId);
+  chrome.storage.session.remove([sessionKey(tabId), subSessionKey(tabId)]).catch(() => {});
 });
 
 async function scanAllFrames(tabId) {
@@ -624,6 +671,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "GET_TAB_MEDIA") {
     getTabMedia(message.tabId).then((items) => {
+      sendResponse({ ok: true, items });
+    });
+    return true;
+  }
+
+  if (message.type === "GET_TAB_SUBTITLES") {
+    getTabSubtitles(message.tabId).then((items) => {
       sendResponse({ ok: true, items });
     });
     return true;

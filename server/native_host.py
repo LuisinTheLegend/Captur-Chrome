@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-HOST_VERSION = "1.3.0"
+HOST_VERSION = "1.4.0"
 DEFAULT_PORT = 9847
 DEFAULT_IDLE_TIMEOUT = 600
 SERVER_DIR = Path(__file__).resolve().parent
@@ -67,7 +67,11 @@ def spawn_detached_server(port: int, idle_timeout: int) -> None:
         python_exe = Path(sys.executable)
 
     server_py = SERVER_DIR / "server.py"
-    log_file = SERVER_DIR / "captur_server.log"
+    if os.name == "nt":
+        user_data = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "Captur"
+    else:
+        user_data = Path.home() / ".captur"
+    log_file = user_data / "captur_server.log"
 
     cmd = [
         str(python_exe),
