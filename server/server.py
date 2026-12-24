@@ -11,9 +11,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+import urllib.request
 from urllib.parse import urlparse
-
-import yt_dlp
 
 from downloader import (
     DownloadManager,
@@ -23,11 +22,12 @@ from downloader import (
     get_gemini_api_key,
     get_gemini_model,
     get_settings_public,
+    get_ytdlp_version,
     list_available_gemini_models,
     update_settings,
 )
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9847
 
@@ -163,7 +163,7 @@ class CapturHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "version": VERSION,
-                    "ytdlp_version": yt_dlp.version.__version__,
+                    "ytdlp_version": get_ytdlp_version(),
                     "ffmpeg_available": bool(ffmpeg_path),
                     "ffmpeg_path": ffmpeg_path or "",
                     "download_dir": str(get_download_dir()),
@@ -219,10 +219,57 @@ class CapturHandler(BaseHTTPRequestHandler):
             return
 
         path = urlparse(self.path).path.rstrip("/") or "/"
+        if path.startswith("/api/recordings/") and path.endswith("/chunk"):
+            rec_id = path[len("/api/recordings/") : -len("/chunk")].strip("/")
+            raw_len = self.headers.get("Content-Length")
+            try:
+                length = int(raw_len or 0)
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "Content-Length inválido."}, origin)
+                return
+            if length <= 0 or length > 64 * 1024 * 1024:
+                self._send_json(400, {"ok": False, "error": "Tamanho de chunk inválido."}, origin)
+                return
+            chunk = self.rfile.read(length)
+            if len(chunk) != length:
+                self._send_json(400, {"ok": False, "error": "Chunk incompleto."}, origin)
+                return
+            try:
+                total = manager.append_recording_chunk(rec_id, chunk)
+                self._send_json(200, {"ok": True, "bytes_written": total}, origin)
+            except KeyError as exc:
+                self._send_json(404, {"ok": False, "error": str(exc).strip("'")}, origin)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)}, origin)
+            return
+
         try:
             body = self._read_json_body()
         except Exception as exc:
             self._send_json(400, {"ok": False, "error": str(exc)}, origin)
+            return
+
+        if path == "/api/recordings/start":
+            try:
+                session = manager.start_recording_session(body)
+                self._send_json(201, {"ok": True, **session}, origin)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)}, origin)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)}, origin)
+            return
+
+        if path.startswith("/api/recordings/") and path.endswith("/finish"):
+            rec_id = path[len("/api/recordings/") : -len("/finish")].strip("/")
+            try:
+                job = manager.finish_recording_session(rec_id, body)
+                self._send_json(202, {"ok": True, "job_id": job["id"], "job": job}, origin)
+            except KeyError as exc:
+                self._send_json(404, {"ok": False, "error": str(exc).strip("'")}, origin)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)}, origin)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)}, origin)
             return
 
         if path == "/api/analyze":
@@ -245,6 +292,19 @@ class CapturHandler(BaseHTTPRequestHandler):
             try:
                 job = manager.start_job(body)
                 self._send_json(202, {"ok": True, "job_id": job["id"], "job": job}, origin)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)}, origin)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)}, origin)
+            return
+
+        if path.startswith("/api/jobs/") and path.endswith("/retry"):
+            job_id = path[len("/api/jobs/") : -len("/retry")].strip("/")
+            try:
+                job = manager.retry_job(job_id, body)
+                self._send_json(202, {"ok": True, "job": job}, origin)
+            except KeyError as exc:
+                self._send_json(404, {"ok": False, "error": str(exc).strip("'")}, origin)
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)}, origin)
             except Exception as exc:
@@ -299,6 +359,19 @@ class CapturHandler(BaseHTTPRequestHandler):
             return
 
         path = urlparse(self.path).path.rstrip("/") or "/"
+        if path.startswith("/api/recordings/"):
+            rec_id = path.split("/api/recordings/", 1)[1].strip("/")
+            if manager.cancel_recording_session(rec_id):
+                self._send_json(200, {"ok": True}, origin)
+            else:
+                self._send_json(404, {"ok": False, "error": "Gravação não encontrada."}, origin)
+            return
+
+        if path == "/api/jobs":
+            result = manager.clear_finished_jobs()
+            self._send_json(200, {"ok": True, **result}, origin)
+            return
+
         if path.startswith("/api/jobs/"):
             job_id = path.split("/api/jobs/", 1)[1]
             if manager.cancel_or_remove_job(job_id):
@@ -316,8 +389,16 @@ def _start_idle_watchdog(srv: CapturHTTPServer) -> None:
     poll_interval = min(5.0, max(0.5, srv.idle_timeout / 4.0))
 
     def watchdog() -> None:
+        last_tick = time.monotonic()
         while True:
             time.sleep(poll_interval)
+            now = time.monotonic()
+            elapsed_since_tick = now - last_tick
+            last_tick = now
+            if elapsed_since_tick > poll_interval + 30.0:
+                srv.log("Sistema retornou da suspensão; reiniciando temporizador de inatividade.")
+                srv.touch_activity()
+                continue
             if manager.has_active_jobs():
                 srv.touch_activity()
                 continue
@@ -336,6 +417,7 @@ def create_server(
     log_file: str | None = None,
 ) -> CapturHTTPServer:
     srv = CapturHTTPServer((host, port), CapturHandler, idle_timeout=idle_timeout, log_file=log_file)
+    manager.set_logger(srv.log)
     _start_idle_watchdog(srv)
     return srv
 
@@ -350,12 +432,36 @@ def main() -> None:
     ffmpeg_path = get_ffmpeg_path()
     dl_dir = get_download_dir()
 
-    srv = create_server(DEFAULT_HOST, args.port, idle_timeout=args.idle_timeout, log_file=args.log_file)
+    try:
+        srv = create_server(DEFAULT_HOST, args.port, idle_timeout=args.idle_timeout, log_file=args.log_file)
+    except OSError:
+        try:
+            with urllib.request.urlopen(f"http://{DEFAULT_HOST}:{args.port}/api/health", timeout=1.0) as resp:
+                if resp.status == 200:
+                    msg = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Servidor Captur já está em execução nesta porta."
+                    if args.log_file:
+                        try:
+                            lp = Path(args.log_file)
+                            lp.parent.mkdir(parents=True, exist_ok=True)
+                            with lp.open("a", encoding="utf-8") as f:
+                                f.write(msg + "\n")
+                        except OSError:
+                            pass
+                    if sys.stdout is not None:
+                        try:
+                            print("Servidor Captur já está em execução nesta porta.")
+                        except Exception:
+                            pass
+                    return
+        except Exception:
+            pass
+        raise
+
     srv.log("=" * 56)
     srv.log(f"  Captur Companion Server v{VERSION}")
     srv.log(f"  Endereço      : http://{DEFAULT_HOST}:{args.port}")
     srv.log(f"  Pasta destino : {dl_dir}")
-    srv.log(f"  yt-dlp        : {yt_dlp.version.__version__}")
+    srv.log(f"  yt-dlp        : {get_ytdlp_version()}")
     srv.log(f"  FFmpeg        : {'OK (' + ffmpeg_path + ')' if ffmpeg_path else 'NÃO ENCONTRADO'}")
     if args.idle_timeout > 0:
         srv.log(f"  Modo          : Sob demanda (auto-desliga após {args.idle_timeout}s sem uso)")
@@ -369,6 +475,7 @@ def main() -> None:
         srv.log("\nServidor Captur encerrado.")
     finally:
         srv.server_close()
+        manager.cleanup_all_temp()
 
 
 if __name__ == "__main__":

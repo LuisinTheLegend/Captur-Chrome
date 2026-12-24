@@ -82,8 +82,45 @@ async function saveTabMedia(tabId, list) {
   updateBadge(tabId, list.length);
 }
 
+const REC_SESSION_KEY = "capturRecordingState";
+let recordingStateCache = null;
+
+async function getRecordingState() {
+  if (recordingStateCache !== null) return recordingStateCache;
+  try {
+    const res = await chrome.storage.session.get(REC_SESSION_KEY);
+    recordingStateCache = res[REC_SESSION_KEY] || { active: false, status: "idle" };
+    return recordingStateCache;
+  } catch {
+    return { active: false, status: "idle" };
+  }
+}
+
+async function setRecordingState(next) {
+  recordingStateCache = next || { active: false, status: "idle" };
+  try {
+    await chrome.storage.session.set({ [REC_SESSION_KEY]: recordingStateCache });
+  } catch {
+    // ignore
+  }
+  await setRecordingBadge(recordingStateCache.active ? recordingStateCache.status : "idle");
+}
+
+async function setRecordingBadge(status) {
+  if (status === "recording") {
+    await chrome.action.setBadgeText({ text: "REC" }).catch(() => {});
+    await chrome.action.setBadgeBackgroundColor({ color: "#e25555" }).catch(() => {});
+  } else if (status === "paused") {
+    await chrome.action.setBadgeText({ text: "PAU" }).catch(() => {});
+    await chrome.action.setBadgeBackgroundColor({ color: "#e89b2d" }).catch(() => {});
+  } else {
+    await chrome.action.setBadgeText({ text: "" }).catch(() => {});
+  }
+}
+
 function updateBadge(tabId, count) {
   if (tabId < 0) return;
+  if (recordingStateCache && recordingStateCache.active) return;
   const text = count > 0 ? String(Math.min(count, 99)) : "";
   chrome.action.setBadgeText({ tabId, text }).catch(() => {});
   if (count > 0) {
@@ -119,14 +156,48 @@ function classifyMedia(url, contentType, resourceType = "") {
     (/(\/hls\/|manifest)/i.test(normalizedUrl) && /m3u8/i.test(normalizedUrl)) ||
     ct.includes("mpegurl")
   ) {
-    const looksMaster =
-      /(master|playlist|index|manifest|hls)/i.test(normalizedUrl) &&
-      !/(audio|a1_|_a\.m3u8)/i.test(normalizedUrl);
+    const isAudioOnly = /(^|[\/_\-.])(audio|a\d+|_a)(\.|[\/_\-]|$)|\/audio\//i.test(normalizedUrl);
+    if (isAudioOnly) {
+      return {
+        url: normalizedUrl,
+        kind: "hls",
+        priority: 70,
+        label: "Stream HLS Áudio (.m3u8)",
+      };
+    }
+    const isVariant =
+      /(^|[\/_\-.])(2160|1440|1080|720|540|480|360|240|144)p?([\/_\-.]|$)|chunklist|video[_-]?\d|variant|rendition|media[_-]?\d/i.test(
+        normalizedUrl
+      );
+    if (isVariant) {
+      return {
+        url: normalizedUrl,
+        kind: "hls",
+        priority: 82,
+        label: "Stream HLS Variante (.m3u8)",
+      };
+    }
+    if (/(master|manifest|main|abr)(\.|[\/_\-]|$)/i.test(normalizedUrl)) {
+      return {
+        url: normalizedUrl,
+        kind: "hls",
+        priority: 105,
+        label: "Stream HLS Principal (.m3u8)",
+      };
+    }
+    if (/(playlist|index|hls)(\.|[\/_\-]|$)/i.test(normalizedUrl)) {
+      return {
+        url: normalizedUrl,
+        kind: "hls",
+        priority: 98,
+        label: "Stream HLS Principal (.m3u8)",
+      };
+    }
     return {
       url: normalizedUrl,
       kind: "hls",
-      priority: looksMaster ? 100 : 85,
-      label: looksMaster ? "Stream HLS Principal (.m3u8)" : "Stream HLS (.m3u8)",
+      priority: 85,
+      label: "Stream HLS (.m3u8)",
     };
   }
   if (/\.mpd(\?|#|\/|$)/i.test(normalizedUrl) || ct.includes("dash+xml")) {
@@ -625,6 +696,7 @@ async function getCookiesForUrls(urls) {
 }
 
 const NATIVE_HOST_NAME = "com.captur.host";
+const SERVER_URL = "http://127.0.0.1:9847";
 let ensureServerInflight = null;
 
 function sendNative(payload) {
@@ -656,8 +728,322 @@ function ensureServerOnDemand() {
   return ensureServerInflight;
 }
 
+const OFFSCREEN_URL = "offscreen/offscreen.html";
+
+async function hasOffscreenDocument() {
+  if (typeof chrome.runtime.getContexts === "function") {
+    try {
+      const contexts = await chrome.runtime.getContexts({
+        contextTypes: ["OFFSCREEN_DOCUMENT"],
+        documentUrls: [chrome.runtime.getURL(OFFSCREEN_URL)],
+      });
+      return contexts.length > 0;
+    } catch {
+      // fall through
+    }
+  }
+  if (chrome.offscreen && typeof chrome.offscreen.hasDocument === "function") {
+    try {
+      return await chrome.offscreen.hasDocument();
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function ensureOffscreenDocument() {
+  if (await hasOffscreenDocument()) return;
+  await chrome.offscreen.createDocument({
+    url: OFFSCREEN_URL,
+    reasons: ["USER_MEDIA", "DISPLAY_MEDIA", "AUDIO_PLAYBACK"],
+    justification: "Gravação de tela/aba com áudio em segundo plano no Captur.",
+  });
+}
+
+async function closeOffscreenDocument() {
+  if (!(await hasOffscreenDocument())) return;
+  try {
+    await chrome.offscreen.closeDocument();
+  } catch {
+    // ignore
+  }
+}
+
+async function isServerHealthy() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1200);
+  try {
+    const resp = await fetch(`${SERVER_URL}/api/health`, { signal: controller.signal });
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function chooseDesktopMediaAsync(sources, tab) {
+  return new Promise((resolve) => {
+    const cb = (streamId, options) => {
+      resolve({
+        streamId: streamId || "",
+        canRequestAudioTrack:
+          options && typeof options.canRequestAudioTrack === "boolean"
+            ? options.canRequestAudioTrack
+            : true,
+      });
+    };
+    if (tab && typeof tab.id === "number") {
+      chrome.desktopCapture.chooseDesktopMedia(sources, tab, cb);
+    } else {
+      chrome.desktopCapture.chooseDesktopMedia(sources, cb);
+    }
+  });
+}
+
+function getTabStreamIdAsync(tabId) {
+  return new Promise((resolve, reject) => {
+    chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (streamId) => {
+      if (chrome.runtime.lastError || !streamId) {
+        reject(new Error((chrome.runtime.lastError && chrome.runtime.lastError.message) || "Falha ao capturar aba."));
+      } else {
+        resolve(streamId);
+      }
+    });
+  });
+}
+
+async function handleStartRecording(opts = {}) {
+  const cur = await getRecordingState();
+  if (cur && cur.active) {
+    return { ok: false, error: "Já existe uma gravação em andamento." };
+  }
+
+  const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const sourceMode = opts.sourceMode === "current_tab" ? "current_tab" : "picker";
+  const includeSystemAudio = opts.includeSystemAudio !== false;
+  const includeMic = Boolean(opts.includeMic);
+  const format = opts.format === "webm" ? "webm" : "mp4";
+  const resolution = String(opts.resolution || "native");
+  const fps = Number(opts.fps) === 60 ? 60 : 30;
+  const title =
+    String(opts.title || "").trim() ||
+    (activeTab && activeTab.title ? `Gravacao - ${activeTab.title}` : "") ||
+    `Gravacao_${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}`;
+
+  let streamId = "";
+  let canRequestAudioTrack = includeSystemAudio;
+
+  if (sourceMode === "current_tab") {
+    if (!activeTab || typeof activeTab.id !== "number") {
+      return { ok: false, error: "Nenhuma aba ativa disponível para gravação." };
+    }
+    try {
+      streamId = await getTabStreamIdAsync(activeTab.id);
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  } else {
+    const sources = includeSystemAudio
+      ? ["screen", "window", "tab", "audio"]
+      : ["screen", "window", "tab"];
+    const picked = await chooseDesktopMediaAsync(sources, activeTab);
+    if (!picked.streamId) {
+      return { ok: false, cancelled: true };
+    }
+    streamId = picked.streamId;
+    canRequestAudioTrack = includeSystemAudio && picked.canRequestAudioTrack;
+  }
+
+  let serverOnline = await isServerHealthy();
+  if (!serverOnline) {
+    const wake = await ensureServerOnDemand();
+    if (wake && wake.ok) {
+      serverOnline = await isServerHealthy();
+    }
+  }
+
+  let recordingId = "";
+  if (serverOnline) {
+    try {
+      const resp = await fetch(`${SERVER_URL}/api/recordings/start`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Captur-Client": "extension",
+        },
+        body: JSON.stringify({
+          title,
+          format,
+          has_audio: Boolean(canRequestAudioTrack || includeMic),
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.ok && data.recording_id) {
+        recordingId = data.recording_id;
+      } else {
+        serverOnline = false;
+      }
+    } catch {
+      serverOnline = false;
+    }
+  }
+
+  try {
+    await ensureOffscreenDocument();
+    const res = await chrome.runtime.sendMessage({
+      target: "offscreen",
+      type: "OFFSCREEN_START_RECORDING",
+      options: {
+        streamId,
+        sourceMode,
+        includeSystemAudio,
+        canRequestAudioTrack,
+        includeMic,
+        resolution,
+        fps,
+        format,
+        title,
+        serverOnline,
+        recordingId,
+      },
+    });
+    if (!res || !res.ok) {
+      if (recordingId) {
+        fetch(`${SERVER_URL}/api/recordings/${recordingId}`, {
+          method: "DELETE",
+          headers: { "X-Captur-Client": "extension" },
+        }).catch(() => {});
+      }
+      await closeOffscreenDocument();
+      return { ok: false, error: (res && res.error) || "Não foi possível iniciar a gravação." };
+    }
+    await setRecordingState(res.state);
+    return { ok: true, state: res.state, warning: res.warning || "" };
+  } catch (err) {
+    if (recordingId) {
+      fetch(`${SERVER_URL}/api/recordings/${recordingId}`, {
+        method: "DELETE",
+        headers: { "X-Captur-Client": "extension" },
+      }).catch(() => {});
+    }
+    await closeOffscreenDocument();
+    return { ok: false, error: (err && err.message) || "Erro ao iniciar gravador em segundo plano." };
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || typeof message !== "object") return false;
+  if (message.target === "offscreen") return false;
+
+  if (message.from === "offscreen") {
+    if (message.type === "RECORDING_STATE_CHANGED" && message.state) {
+      setRecordingState(message.state);
+      return false;
+    }
+    if (message.type === "RECORDING_FINISHED_DIRECT" && message.url) {
+      chrome.downloads.download(
+        {
+          url: message.url,
+          filename: message.filename || "Captur_gravacao.webm",
+          saveAs: false,
+        },
+        () => {
+          setRecordingState({ active: false, status: "idle" });
+          closeOffscreenDocument();
+        }
+      );
+      return false;
+    }
+    if (
+      message.type === "RECORDING_FINISHED_SERVER" ||
+      message.type === "RECORDING_CANCELLED" ||
+      message.type === "RECORDING_ERROR"
+    ) {
+      setRecordingState({
+        active: false,
+        status: "idle",
+        lastError: message.error || "",
+        lastJobId: message.job_id || "",
+      });
+      closeOffscreenDocument();
+      return false;
+    }
+    return false;
+  }
+
+  if (message.type === "GET_RECORDING_STATE") {
+    (async () => {
+      const stored = await getRecordingState();
+      if (stored && stored.active) {
+        if (await hasOffscreenDocument()) {
+          try {
+            const live = await chrome.runtime.sendMessage({
+              target: "offscreen",
+              type: "OFFSCREEN_GET_STATE",
+            });
+            if (live && live.ok && live.state) {
+              await setRecordingState(live.state);
+              sendResponse({ ok: true, state: live.state });
+              return;
+            }
+          } catch {
+            // fall through to self-heal
+          }
+        }
+        const cleared = { active: false, status: "idle" };
+        await setRecordingState(cleared);
+        sendResponse({ ok: true, state: cleared });
+        return;
+      }
+      sendResponse({ ok: true, state: stored });
+    })();
+    return true;
+  }
+
+  if (message.type === "START_RECORDING") {
+    handleStartRecording(message.options || {}).then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (message.type === "PAUSE_RECORDING") {
+    chrome.runtime
+      .sendMessage({ target: "offscreen", type: "OFFSCREEN_PAUSE_RECORDING" })
+      .then((res) => {
+        if (res && res.ok && res.state) setRecordingState(res.state);
+        sendResponse(res || { ok: false });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "RESUME_RECORDING") {
+    chrome.runtime
+      .sendMessage({ target: "offscreen", type: "OFFSCREEN_RESUME_RECORDING" })
+      .then((res) => {
+        if (res && res.ok && res.state) setRecordingState(res.state);
+        sendResponse(res || { ok: false });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "STOP_RECORDING") {
+    chrome.runtime
+      .sendMessage({ target: "offscreen", type: "OFFSCREEN_STOP_RECORDING" })
+      .then((res) => sendResponse(res || { ok: false }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "CANCEL_RECORDING") {
+    chrome.runtime
+      .sendMessage({ target: "offscreen", type: "OFFSCREEN_CANCEL_RECORDING" })
+      .then((res) => sendResponse(res || { ok: false }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
 
   if (message.type === "ENSURE_SERVER") {
     ensureServerOnDemand().then((res) => sendResponse(res));
@@ -701,6 +1087,39 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     getCookiesForUrls(message.urls)
       .then((cookies) => sendResponse({ ok: true, cookies }))
       .catch(() => sendResponse({ ok: true, cookies: [] }));
+    return true;
+  }
+
+  if (message.type === "START_SERVER_DOWNLOAD") {
+    (async () => {
+      try {
+        const cookieUrls = Array.isArray(message.cookieUrls) ? message.cookieUrls : [];
+        const cookies = await getCookiesForUrls(cookieUrls);
+        const body = {
+          ...(message.payload || {}),
+          cookies: cookies.length ? cookies : undefined,
+        };
+        const resp = await fetch(`${SERVER_URL}/api/download`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Captur-Client": "extension",
+          },
+          body: JSON.stringify(body),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.ok === false) {
+          sendResponse({ ok: false, error: data.error || `Erro HTTP ${resp.status}` });
+          return;
+        }
+        sendResponse({ ok: true, data });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: (err && err.message) || "Falha ao enviar download para o servidor local.",
+        });
+      }
+    })();
     return true;
   }
 

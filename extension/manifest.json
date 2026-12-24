@@ -2,9 +2,9 @@
   "manifest_version": 3,
   "name": "Captur — Downloader de Vídeo, Áudio e Imagem",
   "short_name": "Captur",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzdHUkFJyBCxtJuQc6f1Sv8STmfVdoCxfuBE3ftVu1rCSR7rGR4AS4y/2DDfDCl3/spONfl8xIDu2NVYbMi3QpLInNcnCuBAqDJHJQH4OzC4QB40lt0BO/Cee2948eG30NKVEuObzpnWCCjl8bV7XO4zataXuUzeQPZ7SHdQwIoc17fbZ4WMHIi0X5arnykyea5J98JCaP2hgHVlwAQb5kdPj74vL/XGfnaAt4QcJb54swlHE4fXnXZjuFvZ1nGlTQOPRkJhL7x08HN8sxZ0iBJnLcZDKZa02r24Y/ZAMAGPEbNmYrPLprFnkRIuqEIZUEt8+HFXSuNUyRC56J8tQrQIDAQAB",
-  "description": "Baixe vídeos com áudio, só áudio, só vídeo sem som, thumbnails e frames de sites populares e páginas HTML5.",
+  "description": "Baixe vídeos, áudios, imagens, transcreva aulas com Gemini e grave tela/janela/aba com áudio opcional.",
   "permissions": [
     "activeTab",
     "tabs",
@@ -13,7 +13,10 @@
     "nativeMessaging",
     "storage",
     "webRequest",
-    "scripting"
+    "scripting",
+    "desktopCapture",
+    "tabCapture",
+    "offscreen"
   ],
   "host_permissions": [
     "<all_urls>",

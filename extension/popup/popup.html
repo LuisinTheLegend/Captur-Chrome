@@ -126,6 +126,21 @@
       <pre class="diag-box hidden mono" id="diag-box"></pre>
     </section>
 
+    <!-- Editable Output Filename -->
+    <section class="filename-strip">
+      <div class="sources-header">
+        <label for="input-filename">Nome do arquivo</label>
+        <button type="button" class="btn-text hidden" id="btn-reset-filename">Restaurar automático</button>
+      </div>
+      <input
+        type="text"
+        id="input-filename"
+        placeholder="Automático (título detectado)..."
+        spellcheck="false"
+        autocomplete="off"
+      >
+    </section>
+
     <!-- Mode Tabs -->
     <nav class="mode-tabs" role="tablist" aria-label="Modo de download">
       <button type="button" class="mode-tab active" data-mode="video_audio" role="tab" aria-selected="true">
@@ -167,6 +182,13 @@
           <line x1="8" y1="17" x2="13" y2="17"></line>
         </svg>
         <span>Transcrição</span>
+      </button>
+      <button type="button" class="mode-tab" data-mode="record" role="tab" aria-selected="false">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="9"></circle>
+          <circle cx="12" cy="12" r="4" fill="currentColor"></circle>
+        </svg>
+        <span>Gravar</span>
       </button>
     </nav>
 
@@ -289,7 +311,7 @@
           <div class="field-group">
             <label for="tr-format">Arquivo</label>
             <select id="tr-format">
-              <option value="txt">.TXT (NotebookLM)</option>
+              <option value="txt">.TXT</option>
               <option value="md">.MD (Markdown)</option>
             </select>
           </div>
@@ -321,6 +343,73 @@
         <button type="button" class="btn-primary" id="btn-dl-transcribe">Transcrever para .TXT</button>
       </div>
 
+      <!-- Panel: Screen / Window / Tab Recorder -->
+      <div class="mode-panel" id="panel-record">
+        <div id="rec-idle-controls" class="mode-panel active">
+          <div class="controls-grid">
+            <div class="field-group">
+              <label for="rec-source">Origem da captura</label>
+              <select id="rec-source">
+                <option value="picker">Escolher (Tela / Janela / Aba)</option>
+                <option value="current_tab">Aba atual (1 clique)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="rec-format">Formato</label>
+              <select id="rec-format">
+                <option value="mp4">MP4 (H.264 / AAC)</option>
+                <option value="webm">WebM (Rápido)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="rec-resolution">Resolução</label>
+              <select id="rec-resolution">
+                <option value="native">Nativa</option>
+                <option value="1080">1080p (Full HD)</option>
+                <option value="720">720p (HD)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="rec-fps">FPS</label>
+              <select id="rec-fps">
+                <option value="30">30 fps</option>
+                <option value="60">60 fps</option>
+              </select>
+            </div>
+          </div>
+          <div class="rec-checkboxes">
+            <label class="checkbox-row">
+              <input type="checkbox" id="rec-system-audio" checked>
+              <span>Incluir áudio da aba / sistema</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="rec-mic">
+              <span>Incluir microfone</span>
+            </label>
+          </div>
+          <p class="helper-note">No Windows, o Chrome permite áudio do sistema em Tela inteira ou Aba (não em Janela isolada).</p>
+          <button type="button" class="btn-primary" id="btn-rec-start">Iniciar gravação</button>
+        </div>
+
+        <div id="rec-active-controls" class="mode-panel hidden">
+          <div class="rec-status-card" id="rec-status-card">
+            <div class="rec-indicator">
+              <span class="rec-dot"></span>
+              <div class="rec-meta">
+                <span class="rec-label" id="rec-status-label">Gravando...</span>
+                <span class="rec-sub" id="rec-meta">Tela / Aba</span>
+              </div>
+            </div>
+            <span class="rec-timer mono" id="rec-timer">00:00</span>
+          </div>
+          <div class="rec-actions-row">
+            <button type="button" class="btn-secondary" id="btn-rec-pause">Pausar</button>
+            <button type="button" class="btn-danger" id="btn-rec-stop">Parar e salvar</button>
+          </div>
+          <button type="button" class="btn-text" id="btn-rec-cancel">Descartar gravação</button>
+        </div>
+      </div>
+
       <div class="feedback-bar hidden" id="feedback-bar" role="status"></div>
     </main>
 
@@ -328,7 +417,10 @@
     <section class="jobs-section hidden" id="jobs-section">
       <div class="jobs-header">
         <span>Downloads</span>
-        <button type="button" class="btn-text" id="btn-open-folder-head">Abrir pasta</button>
+        <div class="jobs-header-actions">
+          <button type="button" class="btn-text" id="btn-clear-jobs">Limpar fila</button>
+          <button type="button" class="btn-text" id="btn-open-folder-head">Abrir pasta</button>
+        </div>
       </div>
       <ul class="jobs-list" id="jobs-list"></ul>
     </section>

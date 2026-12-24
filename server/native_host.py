@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-HOST_VERSION = "1.4.0"
+HOST_VERSION = "1.5.0"
 DEFAULT_PORT = 9847
 DEFAULT_IDLE_TIMEOUT = 600
 SERVER_DIR = Path(__file__).resolve().parent
@@ -59,7 +59,26 @@ def probe_health(port: int, timeout: float = 0.6) -> dict[str, Any] | None:
     return None
 
 
-def spawn_detached_server(port: int, idle_timeout: int) -> None:
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
+def _get_user_data_dir() -> Path:
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "Captur"
+    return Path.home() / ".captur"
+
+
+def _log_host(msg: str) -> None:
+    try:
+        log_path = _get_user_data_dir() / "native_host.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except OSError:
+        pass
+
+
+def spawn_detached_server(port: int, idle_timeout: int) -> subprocess.Popen[bytes]:
     scripts_dir = SERVER_DIR / ".venv" / "Scripts"
     pythonw = scripts_dir / "pythonw.exe"
     python_exe = pythonw if pythonw.exists() else (scripts_dir / "python.exe")
@@ -67,11 +86,7 @@ def spawn_detached_server(port: int, idle_timeout: int) -> None:
         python_exe = Path(sys.executable)
 
     server_py = SERVER_DIR / "server.py"
-    if os.name == "nt":
-        user_data = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "Captur"
-    else:
-        user_data = Path.home() / ".captur"
-    log_file = user_data / "captur_server.log"
+    log_file = _get_user_data_dir() / "captur_server.log"
 
     cmd = [
         str(python_exe),
@@ -92,15 +107,29 @@ def spawn_detached_server(port: int, idle_timeout: int) -> None:
         "close_fds": True,
     }
     if os.name == "nt":
-        kwargs["creationflags"] = (
-            subprocess.CREATE_NO_WINDOW
-            | subprocess.DETACHED_PROCESS
-            | subprocess.CREATE_NEW_PROCESS_GROUP
-        )
-    else:
-        kwargs["start_new_session"] = True
+        base_flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                creationflags=base_flags | CREATE_BREAKAWAY_FROM_JOB,
+                **kwargs,
+            )
+            _log_host(f"Servidor iniciado (pid={proc.pid}, breakaway=True, port={port})")
+            return proc
+        except (OSError, PermissionError) as exc:
+            _log_host(f"Breakaway indisponível ({exc}); iniciando com flags padrão.")
+            proc = subprocess.Popen(
+                cmd,
+                creationflags=base_flags,
+                **kwargs,
+            )
+            _log_host(f"Servidor iniciado (pid={proc.pid}, breakaway=False, port={port})")
+            return proc
 
-    subprocess.Popen(cmd, **kwargs)
+    kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    _log_host(f"Servidor iniciado (pid={proc.pid}, port={port})")
+    return proc
 
 
 def handle_ensure_server(msg: dict[str, Any]) -> dict[str, Any]:
@@ -116,21 +145,34 @@ def handle_ensure_server(msg: dict[str, Any]) -> dict[str, Any]:
             "version": existing.get("version", ""),
         }
 
-    spawn_detached_server(port, idle_timeout)
+    try:
+        proc = spawn_detached_server(port, idle_timeout)
+    except Exception as exc:
+        err_msg = f"Falha ao iniciar o servidor local: {exc}"
+        _log_host(err_msg)
+        return {"ok": False, "error": err_msg}
 
-    deadline = time.monotonic() + 8.0
+    deadline = time.monotonic() + 15.0
     while time.monotonic() < deadline:
         ready = probe_health(port, timeout=0.5)
         if ready:
+            _log_host(f"Servidor respondeu em /api/health (port={port}, version={ready.get('version', '')}).")
             return {
                 "ok": True,
                 "started": True,
                 "port": port,
                 "version": ready.get("version", ""),
             }
-        time.sleep(0.1)
+        rc = proc.poll()
+        if rc is not None and rc != 0:
+            err_msg = f"Servidor encerrou ao iniciar (código {rc}). Veja captur_server.log."
+            _log_host(err_msg)
+            return {"ok": False, "error": err_msg}
+        time.sleep(0.15)
 
-    return {"ok": False, "error": "O servidor local não respondeu a tempo."}
+    err_msg = "O servidor local não respondeu a tempo (15s). Veja captur_server.log."
+    _log_host(err_msg)
+    return {"ok": False, "error": err_msg}
 
 
 def handle_shutdown_server(msg: dict[str, Any]) -> dict[str, Any]:

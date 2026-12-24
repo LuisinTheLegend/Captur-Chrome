@@ -14,6 +14,93 @@ from typing import Any, Callable
 
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+RETRY_BACKOFF_SECONDS = (3.0, 8.0)
+
+
+class GeminiAPIError(RuntimeError):
+    """Gemini API error carrying HTTP status and retryability metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool = False,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
+        self.retry_after = retry_after
+
+
+def _get_retry_delays(override: tuple[float, ...] | list[float] | None = None) -> tuple[float, ...]:
+    if override is not None:
+        return tuple(max(0.0, float(x)) for x in override)
+    raw = os.environ.get("CAPTUR_GEMINI_RETRY_DELAYS", "").strip()
+    if raw:
+        parsed: list[float] = []
+        for tok in raw.split(","):
+            try:
+                parsed.append(max(0.0, float(tok.strip())))
+            except ValueError:
+                pass
+        if parsed:
+            return tuple(parsed)
+    return RETRY_BACKOFF_SECONDS
+
+
+def _parse_retry_after(err: urllib.error.HTTPError) -> float | None:
+    try:
+        raw = err.headers.get("Retry-After") if err.headers else None
+        if not raw:
+            return None
+        val = float(str(raw).strip())
+        return max(1.0, min(30.0, val))
+    except (TypeError, ValueError):
+        return None
+
+
+def _sleep_with_cancel(seconds: float, cancel_check: Callable[[], None] | None) -> None:
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if cancel_check:
+            cancel_check()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.2, remaining))
+
+
+def _retry_gemini_call(
+    fn: Callable[[], Any],
+    *,
+    progress_cb: Callable[[float, str], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    base_pct: float = 50.0,
+    step_label: str = "Gemini",
+    retry_delays: tuple[float, ...] | list[float] | None = None,
+) -> Any:
+    delays = _get_retry_delays(retry_delays)
+    total_attempts = 1 + len(delays)
+    for attempt in range(1, total_attempts + 1):
+        if cancel_check:
+            cancel_check()
+        try:
+            return fn()
+        except GeminiAPIError as err:
+            if not err.retryable or attempt >= total_attempts:
+                raise
+            wait = err.retry_after if err.retry_after is not None else delays[attempt - 1]
+            reason = str(err.status_code) if err.status_code else "rede"
+            if progress_cb:
+                progress_cb(
+                    base_pct,
+                    f"API Gemini ocupada ({reason}). Tentando novamente em {int(round(wait))}s ({attempt}/{total_attempts})...",
+                )
+            _sleep_with_cancel(wait, cancel_check)
+    raise RuntimeError(f"Falha ao executar {step_label} no Gemini.")
 EXCLUDE_MODEL_TOKENS = (
     "tts",
     "image",
@@ -214,10 +301,20 @@ def _upload_file_to_gemini(file_path: Path, api_key: str, mime_type: str = "audi
         with urllib.request.urlopen(start_req, timeout=60) as resp:
             upload_url = resp.headers.get("X-Goog-Upload-URL") or resp.headers.get("x-goog-upload-url")
     except urllib.error.HTTPError as err:
-        raise RuntimeError(_translate_gemini_http_error(err)) from err
+        raise GeminiAPIError(
+            _translate_gemini_http_error(err),
+            status_code=err.code,
+            retryable=err.code in TRANSIENT_HTTP_CODES,
+            retry_after=_parse_retry_after(err),
+        ) from err
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
+        raise GeminiAPIError(
+            f"Falha temporária de conexão com a API do Gemini: {err}",
+            retryable=True,
+        ) from err
 
     if not upload_url:
-        raise RuntimeError("A API do Gemini não retornou a URL de upload resumível.")
+        raise GeminiAPIError("A API do Gemini não retornou a URL de upload resumível.", retryable=True)
 
     up_req = urllib.request.Request(
         upload_url,
@@ -233,11 +330,21 @@ def _upload_file_to_gemini(file_path: Path, api_key: str, mime_type: str = "audi
         with urllib.request.urlopen(up_req, timeout=180) as resp:
             up_data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
-        raise RuntimeError(_translate_gemini_http_error(err)) from err
+        raise GeminiAPIError(
+            _translate_gemini_http_error(err),
+            status_code=err.code,
+            retryable=err.code in TRANSIENT_HTTP_CODES,
+            retry_after=_parse_retry_after(err),
+        ) from err
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
+        raise GeminiAPIError(
+            f"Falha temporária de conexão com a API do Gemini: {err}",
+            retryable=True,
+        ) from err
 
     file_obj = up_data.get("file") if isinstance(up_data, dict) and "file" in up_data else up_data
     if not isinstance(file_obj, dict) or not file_obj.get("uri"):
-        raise RuntimeError("Resposta inválida da API de arquivos do Gemini.")
+        raise GeminiAPIError("Resposta inválida da API de arquivos do Gemini.", retryable=True)
 
     file_name = str(file_obj.get("name") or "")
     state = str(file_obj.get("state") or "ACTIVE").upper()
@@ -257,12 +364,22 @@ def _upload_file_to_gemini(file_path: Path, api_key: str, mime_type: str = "audi
                 file_obj = inner
                 break
             if state == "FAILED":
-                raise RuntimeError("O Gemini falhou ao processar o arquivo de áudio.")
+                raise GeminiAPIError("O Gemini falhou ao processar o arquivo de áudio.", retryable=False)
         except urllib.error.HTTPError as err:
-            raise RuntimeError(_translate_gemini_http_error(err)) from err
+            raise GeminiAPIError(
+                _translate_gemini_http_error(err),
+                status_code=err.code,
+                retryable=err.code in TRANSIENT_HTTP_CODES,
+                retry_after=_parse_retry_after(err),
+            ) from err
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
+            raise GeminiAPIError(
+                f"Falha temporária de conexão com a API do Gemini: {err}",
+                retryable=True,
+            ) from err
 
     if state != "ACTIVE":
-        raise RuntimeError("Tempo esgotado aguardando o processamento do áudio no Gemini.")
+        raise GeminiAPIError("Tempo esgotado aguardando o processamento do áudio no Gemini.", retryable=True)
     return file_obj
 
 
@@ -325,7 +442,7 @@ def build_prompt(
             "Faça a transcrição COMPLETA e fiel de tudo o que é falado nesta aula, organizada em "
             "parágrafos claros com pontuação natural. Remova apenas vícios de preenchimento sem "
             "conteúdo ('ééé', 'hãã', 'né' repetido), mas preserve 100% das ideias, exemplos, números, "
-            "percentuais, fórmulas e siglas técnicas (ex.: Selic, IPCA+, CDI, P/VP, ROE, FII, etc.). "
+            "percentuais, fórmulas, siglas, termos técnicos e nomes próprios. "
             "Não resuma, não invente conteúdo e retorne apenas o texto transcrito."
         )
 
@@ -368,7 +485,17 @@ def _call_gemini_generate_content(
         with urllib.request.urlopen(req, timeout=300) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
-        raise RuntimeError(_translate_gemini_http_error(err)) from err
+        raise GeminiAPIError(
+            _translate_gemini_http_error(err),
+            status_code=err.code,
+            retryable=err.code in TRANSIENT_HTTP_CODES,
+            retry_after=_parse_retry_after(err),
+        ) from err
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
+        raise GeminiAPIError(
+            f"Falha temporária de conexão com a API do Gemini: {err}",
+            retryable=True,
+        ) from err
 
     candidates = data.get("candidates") or []
     texts: list[str] = []
@@ -395,15 +522,29 @@ def transcribe_audio_with_gemini(
     title: str = "",
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
+    existing_chunks: list[Path] | None = None,
+    completed_chunks: dict[int, str] | None = None,
+    on_chunks_ready: Callable[[list[Path]], None] | None = None,
+    on_chunk_done: Callable[[int, str], None] | None = None,
+    chunk_seconds: int = 1800,
+    retry_delays: tuple[float, ...] | list[float] | None = None,
 ) -> str:
-    """Prepare audio chunks, upload each to Gemini Files API, transcribe, and clean up remote files."""
+    """Prepare audio chunks, upload each to Gemini Files API, transcribe with auto-retry, and clean up remote files."""
     if not api_key or not api_key.strip():
         raise ValueError("Configure sua chave da API do Gemini em Configurações (⚙) antes de transcrever.")
 
-    if progress_cb:
-        progress_cb(45.0, "Convertendo áudio...")
-    chunks = prepare_speech_chunks(audio_path, ffmpeg_path, tmp_dir)
+    if existing_chunks and all(p.exists() and p.stat().st_size > 0 for p in existing_chunks):
+        chunks = list(existing_chunks)
+    else:
+        if progress_cb:
+            progress_cb(45.0, "Convertendo áudio...")
+        chunks = prepare_speech_chunks(audio_path, ffmpeg_path, tmp_dir, chunk_seconds=chunk_seconds)
+
+    if on_chunks_ready:
+        on_chunks_ready(chunks)
+
     total = len(chunks)
+    done_map = dict(completed_chunks or {})
     transcripts: list[str] = []
 
     for idx, chunk_path in enumerate(chunks, start=1):
@@ -411,13 +552,30 @@ def transcribe_audio_with_gemini(
             cancel_check()
 
         base_pct = 50.0 + ((idx - 1) / total) * 45.0
+        cached_text = done_map.get(idx)
+        if cached_text:
+            if progress_cb:
+                progress_cb(
+                    min(96.0, base_pct + (40.0 / total)),
+                    f"Parte {idx}/{total} já transcrita (pulando)...",
+                )
+            transcripts.append(cached_text)
+            continue
+
         if progress_cb:
             progress_cb(
                 base_pct,
                 f"Enviando para o Gemini ({idx}/{total})..." if total > 1 else "Enviando para o Gemini...",
             )
 
-        uploaded = _upload_file_to_gemini(chunk_path, api_key.strip(), mime_type="audio/mpeg")
+        uploaded = _retry_gemini_call(
+            lambda cp=chunk_path: _upload_file_to_gemini(cp, api_key.strip(), mime_type="audio/mpeg"),
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+            base_pct=base_pct,
+            step_label="upload de áudio",
+            retry_delays=retry_delays,
+        )
         remote_name = str(uploaded.get("name") or "")
         remote_uri = str(uploaded.get("uri") or "")
         remote_mime = str(uploaded.get("mimeType") or "audio/mpeg")
@@ -425,9 +583,10 @@ def transcribe_audio_with_gemini(
         try:
             if cancel_check:
                 cancel_check()
+            gen_pct = min(96.0, base_pct + (20.0 / total))
             if progress_cb:
                 progress_cb(
-                    min(96.0, base_pct + (20.0 / total)),
+                    gen_pct,
                     f"Transcrevendo com Gemini ({idx}/{total})...",
                 )
             prompt = build_prompt(
@@ -437,13 +596,22 @@ def transcribe_audio_with_gemini(
                 total_chunks=total,
                 title=title,
             )
-            chunk_text = _call_gemini_generate_content(
-                file_uri=remote_uri,
-                mime_type=remote_mime,
-                prompt=prompt,
-                api_key=api_key.strip(),
-                model=model,
+            chunk_text = _retry_gemini_call(
+                lambda ru=remote_uri, rm=remote_mime, pr=prompt: _call_gemini_generate_content(
+                    file_uri=ru,
+                    mime_type=rm,
+                    prompt=pr,
+                    api_key=api_key.strip(),
+                    model=model,
+                ),
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+                base_pct=gen_pct,
+                step_label="transcrição",
+                retry_delays=retry_delays,
             )
+            if on_chunk_done:
+                on_chunk_done(idx, chunk_text)
             transcripts.append(chunk_text)
         finally:
             _delete_gemini_file(remote_name, api_key.strip())

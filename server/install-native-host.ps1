@@ -58,7 +58,8 @@ $RegistryTargets = @(
     "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.captur.host",
     "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.captur.host",
     "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.captur.host",
-    "HKCU:\Software\Chromium\NativeMessagingHosts\com.captur.host"
+    "HKCU:\Software\Chromium\NativeMessagingHosts\com.captur.host",
+    "HKCU:\Software\Vivaldi\NativeMessagingHosts\com.captur.host"
 )
 
 foreach ($RegPath in $RegistryTargets) {
@@ -69,3 +70,10 @@ foreach ($RegPath in $RegistryTargets) {
 Write-Host "Native Messaging Host 'com.captur.host' instalado com sucesso!" -ForegroundColor Green
 Write-Host "Extension ID : $PrimaryExtId"
 Write-Host "Manifest     : $HostJsonPath"
+
+$SelfTestCode = "import json, struct, subprocess, sys; msg = json.dumps({'action': 'ping'}).encode(); p = subprocess.run([sys.argv[1]], input=struct.pack('<I', len(msg)) + msg, capture_output=True, timeout=10); assert p.returncode == 0, f'exit {p.returncode}: {p.stderr!r}'; body = p.stdout[4:] if len(p.stdout) > 4 else b''; data = json.loads(body.decode('utf-8')); assert data.get('ok') is True, f'unexpected: {data}'; print('OK')"
+$TestOutput = & $VenvPython -c $SelfTestCode $NativeBat
+if ($LASTEXITCODE -ne 0 -or $TestOutput -notmatch "OK") {
+    throw "Falha no teste de comunicação (ping) do native_host.bat: $TestOutput"
+}
+Write-Host "Teste de comunicação (ping): OK" -ForegroundColor Green

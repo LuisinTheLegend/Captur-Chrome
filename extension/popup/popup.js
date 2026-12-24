@@ -11,6 +11,7 @@ const MODE_LABELS = {
   thumbnail: "Thumbnail",
   frame: "Frame",
   transcribe: "Transcrição",
+  recording: "Gravação",
 };
 
 const state = {
@@ -28,8 +29,18 @@ const state = {
   pollTimer: null,
   saveAsDirect: false,
   geminiConfigured: false,
-  geminiModel: "gemini-2.5-flash",
+  geminiModel: "",
+  loadedLocalGeminiModel: false,
+  userChangedGeminiModel: false,
+  lastWakeError: "",
+  recordingState: { active: false, status: "idle" },
+  recTimerId: null,
+  autoFilename: "",
+  userEditedFilename: false,
 };
+
+const DEFAULT_OFFLINE_TEXT =
+  "Downloads diretos HTML5, thumbnails e captura de frame funcionam agora. Para iniciar automaticamente sob demanda em qualquer site, execute <code>server\\install-native-host.bat</code> (1 vez) ou abra <code>server\\start-server.bat</code>.";
 
 const $ = (id) => document.getElementById(id);
 
@@ -104,6 +115,68 @@ function sanitizeFileBase(name) {
   );
 }
 
+const KNOWN_MEDIA_EXT_RE = /\.(mp4|webm|mkv|mov|m4v|m4a|mp3|wav|ogg|opus|aac|flac|m3u8|mpd|bin|ts)$/i;
+
+function stripMatchingExt(name, ext) {
+  let text = String(name || "").trim();
+  const cleanExt = String(ext || "").trim().replace(/^\./, "").toLowerCase();
+  if (!text) return text;
+  for (let i = 0; i < 3; i += 1) {
+    let stripped = false;
+    if (cleanExt) {
+      const suffix = `.${cleanExt}`;
+      if (text.toLowerCase().endsWith(suffix) && text.length > suffix.length) {
+        const trimmed = text.slice(0, -suffix.length).trim();
+        if (trimmed) {
+          text = trimmed;
+          stripped = true;
+        }
+      }
+    }
+    if (!stripped && KNOWN_MEDIA_EXT_RE.test(text)) {
+      const trimmed = text.replace(KNOWN_MEDIA_EXT_RE, "").trim();
+      if (trimmed) {
+        text = trimmed;
+        stripped = true;
+      }
+    }
+    if (!stripped) break;
+  }
+  return text;
+}
+
+const PLACEHOLDER_TITLES = new Set([
+  "carregando informações da aba...",
+  "cole um link acima para baixar",
+  "cole um link ou acesse uma página com vídeo",
+  "mídia da página",
+]);
+
+function setAutoFilename(rawTitle) {
+  const cleanRaw = String(rawTitle || "").trim();
+  if (!cleanRaw || PLACEHOLDER_TITLES.has(cleanRaw.toLowerCase())) return;
+  const safe = sanitizeFileBase(stripMatchingExt(cleanRaw, ""));
+  state.autoFilename = safe;
+  const input = $("input-filename");
+  if (input && !state.userEditedFilename) {
+    input.value = safe;
+  }
+}
+
+function getCustomFilename() {
+  const input = $("input-filename");
+  if (!input || !state.userEditedFilename) return "";
+  return input.value.trim();
+}
+
+function resetFilenameOverride() {
+  state.userEditedFilename = false;
+  const input = $("input-filename");
+  if (input) input.value = state.autoFilename || "";
+  const resetBtn = $("btn-reset-filename");
+  if (resetBtn) resetBtn.classList.add("hidden");
+}
+
 function setFeedback(text, kind = "info") {
   const bar = $("feedback-bar");
   if (!text) {
@@ -154,6 +227,23 @@ function ensureSelectHasOption(sel, modelId) {
   sel.value = modelId;
 }
 
+function persistSelectedGeminiModel(modelId, syncServer = true) {
+  const clean = String(modelId || "").trim();
+  if (!clean) return Promise.resolve();
+  state.geminiModel = clean;
+  state.loadedLocalGeminiModel = true;
+  ensureSelectHasOption($("select-default-gemini-model"), clean);
+  ensureSelectHasOption($("tr-model"), clean);
+  chrome.storage.local.set({ lastGeminiModel: clean }).catch(() => {});
+  if (syncServer && state.serverOnline) {
+    return apiFetch("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({ gemini_model: clean }),
+    }).catch(() => {});
+  }
+  return Promise.resolve();
+}
+
 function populateGeminiModelSelects(models, preferredId) {
   if (!Array.isArray(models) || !models.length) return;
   const selects = [$("select-default-gemini-model"), $("tr-model")];
@@ -167,10 +257,12 @@ function populateGeminiModelSelects(models, preferredId) {
     }
   }
 
-  const chosen = models.some((m) => m.id === preferredId) ? preferredId : models[0].id;
+  const target = state.userChangedGeminiModel ? state.geminiModel : (preferredId || state.geminiModel);
+  const chosen = models.some((m) => m.id === target) ? target : models[0].id;
   state.geminiModel = chosen;
   $("select-default-gemini-model").value = chosen;
   $("tr-model").value = chosen;
+  chrome.storage.local.set({ lastGeminiModel: chosen }).catch(() => {});
 
   if (preferredId && chosen !== preferredId && state.serverOnline) {
     apiFetch("/api/settings", {
@@ -187,7 +279,10 @@ async function loadLiveGeminiModels(silent = true) {
   try {
     const res = await apiFetch("/api/gemini-models", { timeoutMs: 15000 });
     if (res && Array.isArray(res.models) && res.models.length) {
-      populateGeminiModelSelects(res.models, res.selected || state.geminiModel);
+      const preferred = state.userChangedGeminiModel
+        ? state.geminiModel
+        : (state.geminiModel || res.selected);
+      populateGeminiModelSelects(res.models, preferred);
       if (!silent) {
         setFeedback(`${res.models.length} modelos disponíveis carregados da sua conta.`, "success");
       }
@@ -204,10 +299,22 @@ async function loadLiveGeminiModels(silent = true) {
 function applyGeminiSettingsUI(data) {
   const configured = Boolean(data.gemini_api_key_set ?? data.gemini_configured);
   state.geminiConfigured = configured;
-  if (data.gemini_model) {
-    state.geminiModel = data.gemini_model;
-    ensureSelectHasOption($("select-default-gemini-model"), data.gemini_model);
-    ensureSelectHasOption($("tr-model"), data.gemini_model);
+  if (!state.userChangedGeminiModel && data.gemini_model) {
+    if (state.loadedLocalGeminiModel && state.geminiModel && state.geminiModel !== data.gemini_model) {
+      ensureSelectHasOption($("select-default-gemini-model"), state.geminiModel);
+      ensureSelectHasOption($("tr-model"), state.geminiModel);
+      if (state.serverOnline) {
+        apiFetch("/api/settings", {
+          method: "POST",
+          body: JSON.stringify({ gemini_model: state.geminiModel }),
+        }).catch(() => {});
+      }
+    } else {
+      state.geminiModel = data.gemini_model;
+      ensureSelectHasOption($("select-default-gemini-model"), data.gemini_model);
+      ensureSelectHasOption($("tr-model"), data.gemini_model);
+      chrome.storage.local.set({ lastGeminiModel: data.gemini_model }).catch(() => {});
+    }
   }
 
   const badge = $("gemini-key-badge");
@@ -244,17 +351,29 @@ function applyServerOnlineUI(data) {
   applyGeminiSettingsUI(data);
 }
 
-function applyServerOfflineUI() {
+function applyServerOfflineUI(reason = "") {
   const pill = $("server-status");
   const statusText = $("status-text");
   const banner = $("offline-banner");
+  const infoText = banner.querySelector(".offline-info p");
   const stopBtn = $("btn-stop-server");
 
   state.serverOnline = false;
   pill.classList.remove("online");
   pill.classList.add("direct");
   statusText.textContent = "Modo direto";
-  pill.title = "Servidor local desligado";
+  pill.title = reason ? `Servidor local desligado — ${reason}` : "Servidor local desligado";
+  if (infoText) {
+    infoText.innerHTML = DEFAULT_OFFLINE_TEXT;
+    if (reason) {
+      const diag = document.createElement("span");
+      diag.style.display = "block";
+      diag.style.marginTop = "4px";
+      diag.style.color = "#ffb8b8";
+      diag.textContent = `Detalhe: ${reason}`;
+      infoText.appendChild(diag);
+    }
+  }
   banner.classList.remove("hidden");
   stopBtn.classList.add("hidden");
 }
@@ -266,6 +385,7 @@ async function checkServerHealth(autoWake = true) {
   try {
     const data = await apiFetch("/api/health", { timeoutMs: 800 });
     if (data && data.ok) {
+      state.lastWakeError = "";
       applyServerOnlineUI(data);
       return true;
     }
@@ -273,24 +393,38 @@ async function checkServerHealth(autoWake = true) {
     // Server not listening yet
   }
 
+  let wakeError = "";
   if (autoWake) {
     pill.classList.remove("online", "direct");
     statusText.textContent = "Iniciando...";
     try {
       const wake = await chrome.runtime.sendMessage({ type: "ENSURE_SERVER" });
       if (wake && wake.ok) {
-        const data = await apiFetch("/api/health", { timeoutMs: 2500 });
-        if (data && data.ok) {
-          applyServerOnlineUI(data);
-          return true;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            const data = await apiFetch("/api/health", { timeoutMs: 2500 });
+            if (data && data.ok) {
+              state.lastWakeError = "";
+              applyServerOnlineUI(data);
+              return true;
+            }
+          } catch {
+            if (attempt === 0) {
+              await new Promise((r) => setTimeout(r, 300));
+            }
+          }
         }
+        wakeError = "Host nativo respondeu OK, mas /api/health não ficou acessível.";
+      } else if (wake && wake.error) {
+        wakeError = wake.error;
       }
-    } catch {
-      // Native host not installed or failed
+    } catch (err) {
+      wakeError = (err && err.message) || "Falha ao chamar Native Messaging Host.";
     }
   }
 
-  applyServerOfflineUI();
+  state.lastWakeError = wakeError;
+  applyServerOfflineUI(wakeError);
   return false;
 }
 
@@ -302,6 +436,7 @@ async function ensureServerBeforeAction() {
 function updatePreviewCard({ title, thumbnail, duration, site, maxRes }) {
   $("preview-title").textContent = title || "Cole um link ou acesse uma página com vídeo";
   $("preview-site").textContent = site || "Web";
+  setAutoFilename(title);
 
   const thumbImg = $("preview-thumb");
   const placeholder = $("thumb-placeholder");
@@ -599,21 +734,7 @@ async function scanActiveTab() {
     state.activeTabUrl = tab.url || "";
     state.activeTabTitle = tab.title || "";
 
-    try {
-    const subResp = await chrome.runtime.sendMessage({
-      type: "GET_TAB_SUBTITLES",
-      tabId: state.activeTabId,
-    });
-    state.tabSubtitles = subResp && Array.isArray(subResp.items) ? subResp.items : [];
-  } catch {
-    state.tabSubtitles = [];
-  }
-  const subBadge = $("tr-sub-badge");
-  if (subBadge) {
-    subBadge.textContent = state.tabSubtitles.length ? `(${state.tabSubtitles.length} detectada)` : "";
-  }
-
-  if (/^https?:\/\//i.test(state.activeTabUrl)) {
+    if (/^https?:\/\//i.test(state.activeTabUrl)) {
       $("input-url").value = state.activeTabUrl;
       updatePreviewCard({
         title: state.activeTabTitle || state.activeTabUrl,
@@ -752,27 +873,33 @@ async function startServerDownload(payload) {
   const target = getEffectiveTarget();
   const effectiveUrl = payload.url || target.url;
   const effectiveHeaders = payload.headers || target.headers;
-  const cookies = await getScopedCookiesForRequest(effectiveUrl, effectiveHeaders?.Referer);
+  const cookieUrls = [effectiveUrl, state.activeTabUrl, effectiveHeaders?.Referer].filter(
+    (u) => typeof u === "string" && /^https?:\/\//i.test(u)
+  );
 
-  const res = await apiFetch("/api/download", {
-    method: "POST",
-    body: JSON.stringify({
+  const resp = await chrome.runtime.sendMessage({
+    type: "START_SERVER_DOWNLOAD",
+    cookieUrls,
+    payload: {
       ...payload,
       referer: state.activeTabUrl || undefined,
       user_agent: navigator.userAgent,
       headers: effectiveHeaders,
-      cookies,
+      custom_filename: getCustomFilename() || undefined,
       title:
         (state.pageScan && state.pageScan.title) ||
         state.activeTabTitle ||
         (state.analyzedInfo && state.analyzedInfo.title) ||
         undefined,
-    }),
+    },
   });
+  if (!resp || !resp.ok) {
+    throw new Error((resp && resp.error) || "Falha ao adicionar download à fila.");
+  }
   setFeedback("Download adicionado à fila.", "success");
   await refreshJobs();
   ensurePolling();
-  return res;
+  return resp.data;
 }
 
 async function handleVideoAudioDownload() {
@@ -814,7 +941,9 @@ async function handleVideoAudioDownload() {
 
   try {
     const ext = /\.(webm)(\?|$)/i.test(directVideo) ? "webm" : "mp4";
-    const name = `${sanitizeFileBase($("preview-title").textContent)}.${ext}`;
+    const custom = getCustomFilename();
+    const base = custom ? stripMatchingExt(custom, ext) : $("preview-title").textContent;
+    const name = `${sanitizeFileBase(base)}.${ext}`;
     await triggerDirectDownload(directVideo, name);
     setFeedback("Download direto iniciado pelo navegador.", "success");
   } catch (err) {
@@ -838,7 +967,9 @@ async function handleAudioDownload() {
           state.pageScan?.media?.find((m) => m.tag === "audio" && !m.isBlob)?.src;
     if (directAudio) {
       try {
-        const name = `${sanitizeFileBase($("preview-title").textContent)}.mp3`;
+        const custom = getCustomFilename();
+        const base = custom ? stripMatchingExt(custom, "mp3") : $("preview-title").textContent;
+        const name = `${sanitizeFileBase(base)}.mp3`;
         await triggerDirectDownload(directAudio, name);
         setFeedback("Áudio direto iniciado pelo navegador.", "success");
       } catch (err) {
@@ -898,7 +1029,7 @@ async function handleVideoOnlyDownload() {
 async function handleCaptureFrame() {
   setFeedback("");
   const imgFmt = $("img-format").value;
-  const frameFmt = imgFmt === "jpg" ? "jpg" : "png";
+  const frameFmt = ["png", "jpg", "webp"].includes(imgFmt) ? imgFmt : "png";
   const inputUrl = $("input-url").value.trim();
   const isSameAsActiveTab =
     state.activeTabId && inputUrl && state.activeTabUrl && inputUrl === state.activeTabUrl;
@@ -917,7 +1048,10 @@ async function handleCaptureFrame() {
       }
       if (cap && cap.ok && cap.dataUrl) {
         const tsLabel = `${Math.floor(cap.currentTime || 0)}s`;
-        const filename = `${sanitizeFileBase(cap.title)}_frame_${tsLabel}.${cap.format}`;
+        const custom = getCustomFilename();
+        const filename = custom
+          ? `${sanitizeFileBase(stripMatchingExt(custom, cap.format))}.${cap.format}`
+          : `${sanitizeFileBase(cap.title)}_frame_${tsLabel}.${cap.format}`;
         await triggerDirectDownload(cap.dataUrl, filename);
         setFeedback(`Frame capturado (${cap.width}x${cap.height}) e salvo!`, "success");
         return;
@@ -995,7 +1129,10 @@ async function handleThumbnailDownload() {
 
   if (knownThumb) {
     try {
-      const name = `${sanitizeFileBase($("preview-title").textContent)}_thumb.jpg`;
+      const custom = getCustomFilename();
+      const name = custom
+        ? `${sanitizeFileBase(stripMatchingExt(custom, "jpg"))}.jpg`
+        : `${sanitizeFileBase($("preview-title").textContent)}_thumb.jpg`;
       await triggerDirectDownload(knownThumb, name);
       setFeedback("Thumbnail baixada pelo navegador.", "success");
     } catch (err) {
@@ -1037,13 +1174,17 @@ async function handleTranscribe() {
   }
 
   try {
+    const chosenModel = $("tr-model").value;
+    if (chosenModel) {
+      persistSelectedGeminiModel(chosenModel, false);
+    }
     await startServerDownload({
       url: target.url,
       headers: target.headers,
       mode: "transcribe",
       format: $("tr-format").value,
       style: $("tr-style").value,
-      model: $("tr-model").value,
+      model: chosenModel,
       language: $("tr-language").value,
       prefer_subtitles: useSubtitles,
       subtitle_url: firstSub ? firstSub.url : undefined,
@@ -1102,7 +1243,13 @@ function renderJobs(jobs) {
     if (job.status === "done") {
       statusSpan.textContent = "Concluído";
     } else if (job.status === "error") {
-      statusSpan.textContent = job.error || "Erro";
+      const baseErr = job.error || "Erro";
+      const extra =
+        job.can_retry && job.chunks_total > 1 && job.chunks_done > 0
+          ? ` (${job.chunks_done}/${job.chunks_total} partes salvas)`
+          : "";
+      statusSpan.textContent = `${baseErr}${extra}`;
+      statusSpan.title = baseErr;
       statusSpan.style.color = "#ffb8b8";
     } else if (job.status === "cancelled") {
       statusSpan.textContent = "Cancelado";
@@ -1146,6 +1293,30 @@ function renderJobs(jobs) {
       });
       actions.appendChild(cancelBtn);
     } else {
+      if (job.status === "error" && job.can_retry) {
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "btn-text";
+        retryBtn.textContent = "Tentar novamente";
+        retryBtn.title = "Retoma a transcrição sem baixar o vídeo novamente";
+        retryBtn.addEventListener("click", async () => {
+          try {
+            const payload = {};
+            const selModel = $("tr-model").value;
+            if (selModel) payload.model = selModel;
+            await apiFetch(`/api/jobs/${job.id}/retry`, {
+              method: "POST",
+              body: JSON.stringify(payload),
+            });
+            setFeedback("Retomando transcrição sem baixar o vídeo novamente...", "info");
+            await refreshJobs();
+            ensurePolling();
+          } catch (err) {
+            setFeedback(err.message, "error");
+          }
+        });
+        actions.appendChild(retryBtn);
+      }
       const removeBtn = document.createElement("button");
       removeBtn.type = "button";
       removeBtn.className = "btn-text";
@@ -1193,21 +1364,241 @@ function ensurePolling() {
   state.pollTimer = setInterval(refreshJobs, 800);
 }
 
+function stopRecTimer() {
+  if (state.recTimerId) {
+    clearInterval(state.recTimerId);
+    state.recTimerId = null;
+  }
+}
+
+function updateRecTimerText() {
+  const rs = state.recordingState;
+  if (!rs || !rs.active) {
+    $("rec-timer").textContent = "00:00";
+    return;
+  }
+  const now = Date.now();
+  const pausedExtra = rs.status === "paused" && rs.pausedAt ? now - rs.pausedAt : 0;
+  const elapsedSec = Math.max(0, Math.floor((now - rs.startedAt - (rs.totalPausedMs || 0) - pausedExtra) / 1000));
+  $("rec-timer").textContent = formatDuration(elapsedSec) || "00:00";
+}
+
+function renderRecordingUI(recState) {
+  state.recordingState = recState || { active: false, status: "idle" };
+  const idleBox = $("rec-idle-controls");
+  const activeBox = $("rec-active-controls");
+  if (!idleBox || !activeBox) return;
+
+  if (state.recordingState.active) {
+    idleBox.classList.add("hidden");
+    idleBox.classList.remove("active");
+    activeBox.classList.remove("hidden");
+    activeBox.classList.add("active");
+
+    const isPaused = state.recordingState.status === "paused";
+    $("rec-status-card").classList.toggle("paused", isPaused);
+    $("rec-status-label").textContent = isPaused ? "Pausado" : "Gravando...";
+    $("btn-rec-pause").textContent = isPaused ? "Retomar" : "Pausar";
+
+    const parts = [];
+    parts.push(state.recordingState.sourceMode === "current_tab" ? "Aba atual" : "Tela / Janela / Aba");
+    parts.push((state.recordingState.format || "mp4").toUpperCase());
+    if (state.recordingState.hasSystemAudio) parts.push("Áudio");
+    if (state.recordingState.hasMic) parts.push("Mic");
+    $("rec-meta").textContent = parts.join(" · ");
+
+    updateRecTimerText();
+    if (!state.recTimerId) {
+      state.recTimerId = setInterval(updateRecTimerText, 500);
+    }
+  } else {
+    stopRecTimer();
+    idleBox.classList.remove("hidden");
+    idleBox.classList.add("active");
+    activeBox.classList.add("hidden");
+    activeBox.classList.remove("active");
+  }
+}
+
+function activateModeTab(mode) {
+  const tabs = document.querySelectorAll(".mode-tab");
+  const panels = document.querySelectorAll(".mode-panel[id^='panel-']");
+  tabs.forEach((t) => {
+    const active = t.dataset.mode === mode;
+    t.classList.toggle("active", active);
+    t.setAttribute("aria-selected", String(active));
+  });
+  panels.forEach((p) => {
+    p.classList.toggle("active", p.id === `panel-${mode}`);
+  });
+}
+
+async function saveRecPrefs() {
+  const recPrefs = {
+    sourceMode: $("rec-source").value,
+    format: $("rec-format").value,
+    resolution: $("rec-resolution").value,
+    fps: Number($("rec-fps").value) === 60 ? 60 : 30,
+    includeSystemAudio: $("rec-system-audio").checked,
+    includeMic: $("rec-mic").checked,
+  };
+  await chrome.storage.local.set({ recPrefs }).catch(() => {});
+  return recPrefs;
+}
+
+async function checkMicPermissionInteractive() {
+  if (!navigator.permissions || !navigator.permissions.query) return "granted";
+  try {
+    const status = await navigator.permissions.query({ name: "microphone" });
+    if (status.state === "prompt") {
+      chrome.tabs.create({ url: chrome.runtime.getURL("recorder/mic-permission.html") });
+      setFeedback("Autorize o microfone na nova aba aberta e depois clique em Iniciar gravação.", "info");
+      return "prompt";
+    }
+    if (status.state === "denied") {
+      setFeedback(
+        "Acesso ao microfone bloqueado no Chrome. Libere em chrome://settings/content/microphone.",
+        "error"
+      );
+      return "denied";
+    }
+    return "granted";
+  } catch {
+    return "granted";
+  }
+}
+
+async function setupRecorderControls() {
+  try {
+    const stored = await chrome.storage.local.get(["recPrefs"]);
+    const prefs = stored.recPrefs;
+    if (prefs && typeof prefs === "object") {
+      if (prefs.sourceMode) $("rec-source").value = prefs.sourceMode;
+      if (prefs.format) $("rec-format").value = prefs.format;
+      if (prefs.resolution) $("rec-resolution").value = prefs.resolution;
+      if (prefs.fps) $("rec-fps").value = String(prefs.fps);
+      if (typeof prefs.includeSystemAudio === "boolean") {
+        $("rec-system-audio").checked = prefs.includeSystemAudio;
+      }
+      if (typeof prefs.includeMic === "boolean") {
+        $("rec-mic").checked = prefs.includeMic;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  for (const id of ["rec-source", "rec-format", "rec-resolution", "rec-fps", "rec-system-audio"]) {
+    $(id).addEventListener("change", () => saveRecPrefs());
+  }
+
+  $("rec-mic").addEventListener("change", async (e) => {
+    saveRecPrefs();
+    if (e.target.checked) {
+      await checkMicPermissionInteractive();
+    }
+  });
+
+  $("btn-rec-start").addEventListener("click", async () => {
+    const prefs = await saveRecPrefs();
+    setFeedback("");
+    if (prefs.includeMic) {
+      const perm = await checkMicPermissionInteractive();
+      if (perm !== "granted") return;
+    }
+
+    const btn = $("btn-rec-start");
+    btn.disabled = true;
+    btn.textContent = "Iniciando...";
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "START_RECORDING",
+        options: {
+          ...prefs,
+          title:
+            getCustomFilename() ||
+            (state.activeTabTitle ? `Gravacao - ${state.activeTabTitle}` : ""),
+        },
+      });
+      if (res && res.cancelled) {
+        setFeedback("Gravação cancelada.", "info");
+        return;
+      }
+      if (!res || !res.ok) {
+        setFeedback((res && res.error) || "Não foi possível iniciar a gravação.", "error");
+        return;
+      }
+      renderRecordingUI(res.state);
+      if (res.warning) {
+        setFeedback(res.warning, "info");
+      } else {
+        setFeedback("Gravação iniciada! Pode fechar este popup — o ícone mostrará REC.", "success");
+      }
+    } catch (err) {
+      setFeedback(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Iniciar gravação";
+    }
+  });
+
+  $("btn-rec-pause").addEventListener("click", async () => {
+    const isPaused = state.recordingState && state.recordingState.status === "paused";
+    const res = await chrome.runtime.sendMessage({
+      type: isPaused ? "RESUME_RECORDING" : "PAUSE_RECORDING",
+    });
+    if (res && res.ok && res.state) {
+      renderRecordingUI(res.state);
+    } else if (res && res.error) {
+      setFeedback(res.error, "error");
+    }
+  });
+
+  $("btn-rec-stop").addEventListener("click", async () => {
+    const btn = $("btn-rec-stop");
+    btn.disabled = true;
+    btn.textContent = "Salvando...";
+    try {
+      const res = await chrome.runtime.sendMessage({ type: "STOP_RECORDING" });
+      if (!res || !res.ok) {
+        setFeedback((res && res.error) || "Falha ao finalizar gravação.", "error");
+        return;
+      }
+      renderRecordingUI({ active: false, status: "idle" });
+      setFeedback("Gravação finalizada! Acompanhe na fila de Downloads abaixo.", "success");
+      await refreshJobs();
+      ensurePolling();
+    } catch (err) {
+      setFeedback(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Parar e salvar";
+    }
+  });
+
+  $("btn-rec-cancel").addEventListener("click", async () => {
+    await chrome.runtime.sendMessage({ type: "CANCEL_RECORDING" }).catch(() => {});
+    renderRecordingUI({ active: false, status: "idle" });
+    setFeedback("Gravação descartada.", "info");
+  });
+
+  try {
+    const live = await chrome.runtime.sendMessage({ type: "GET_RECORDING_STATE" });
+    if (live && live.ok && live.state && live.state.active) {
+      renderRecordingUI(live.state);
+      activateModeTab("record");
+    }
+  } catch {
+    // ignore
+  }
+}
+
 function setupModeTabs() {
   const tabs = document.querySelectorAll(".mode-tab");
-  const panels = document.querySelectorAll(".mode-panel");
 
   tabs.forEach((tab) => {
     tab.addEventListener("click", () => {
-      const mode = tab.dataset.mode;
-      tabs.forEach((t) => {
-        const active = t === tab;
-        t.classList.toggle("active", active);
-        t.setAttribute("aria-selected", String(active));
-      });
-      panels.forEach((p) => {
-        p.classList.toggle("active", p.id === `panel-${mode}`);
-      });
+      activateModeTab(tab.dataset.mode);
       setFeedback("");
     });
   });
@@ -1226,9 +1617,16 @@ function setupModeTabs() {
 
 async function loadSettings() {
   try {
-    const stored = await chrome.storage.local.get(["saveAsDirect"]);
+    const stored = await chrome.storage.local.get(["saveAsDirect", "lastGeminiModel"]);
     state.saveAsDirect = Boolean(stored.saveAsDirect);
     $("chk-save-as").checked = state.saveAsDirect;
+    if (typeof stored.lastGeminiModel === "string" && stored.lastGeminiModel.trim()) {
+      const savedModel = stored.lastGeminiModel.trim();
+      state.geminiModel = savedModel;
+      state.loadedLocalGeminiModel = true;
+      ensureSelectHasOption($("select-default-gemini-model"), savedModel);
+      ensureSelectHasOption($("tr-model"), savedModel);
+    }
   } catch {
     // Ignore storage errors
   }
@@ -1267,13 +1665,16 @@ async function loadSettings() {
       return;
     }
     const keyVal = $("input-gemini-key").value.trim();
+    const modelVal =
+      state.geminiModel || $("tr-model").value || $("select-default-gemini-model").value;
+    const payload = { gemini_api_key: keyVal };
+    if (modelVal) {
+      payload.gemini_model = modelVal;
+    }
     try {
       const res = await apiFetch("/api/settings", {
         method: "POST",
-        body: JSON.stringify({
-          gemini_api_key: keyVal,
-          gemini_model: $("select-default-gemini-model").value,
-        }),
+        body: JSON.stringify(payload),
       });
       applyGeminiSettingsUI(res);
       $("input-gemini-key").value = "";
@@ -1286,7 +1687,14 @@ async function loadSettings() {
     }
   });
 
+  $("tr-model").addEventListener("change", async (e) => {
+    state.userChangedGeminiModel = true;
+    await persistSelectedGeminiModel(e.target.value, true);
+  });
+
   $("select-default-gemini-model").addEventListener("change", async (e) => {
+    state.userChangedGeminiModel = true;
+    persistSelectedGeminiModel(e.target.value, false);
     if (!state.serverOnline) return;
     try {
       const res = await apiFetch("/api/settings", {
@@ -1329,6 +1737,22 @@ async function loadSettings() {
     }
   });
 
+  $("btn-clear-jobs").addEventListener("click", async () => {
+    if (!state.serverOnline) return;
+    try {
+      const res = await apiFetch("/api/jobs", { method: "DELETE" });
+      await refreshJobs();
+      if (res.removed === 0 && res.remaining > 0) {
+        setFeedback(
+          "Downloads em andamento foram mantidos; cancele-os individualmente se desejar.",
+          "info"
+        );
+      }
+    } catch (err) {
+      setFeedback(err.message, "error");
+    }
+  });
+
   $("btn-open-folder-head").addEventListener("click", () => {
     if (state.serverOnline) {
       apiFetch("/api/open-folder", { method: "POST" }).catch(() => {});
@@ -1339,6 +1763,7 @@ async function loadSettings() {
 document.addEventListener("DOMContentLoaded", async () => {
   setupModeTabs();
   await loadSettings();
+  await setupRecorderControls();
   await Promise.all([checkServerHealth(), scanActiveTab()]);
 
   $("select-source").addEventListener("change", (e) => {
@@ -1361,12 +1786,33 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  $("btn-analyze").addEventListener("click", () => analyzeCurrentUrl(false));
+  $("btn-analyze").addEventListener("click", () => {
+    const curUrl = $("input-url").value.trim();
+    if (curUrl && curUrl !== state.activeTabUrl) {
+      resetFilenameOverride();
+    }
+    analyzeCurrentUrl(false);
+  });
   $("input-url").addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
+      resetFilenameOverride();
       refreshSourcesStrip();
       analyzeCurrentUrl(false);
     }
+  });
+  $("input-url").addEventListener("change", () => {
+    resetFilenameOverride();
+  });
+
+  $("input-filename").addEventListener("input", (e) => {
+    const val = e.target.value.trim();
+    const isCustom = Boolean(val) && val !== state.autoFilename;
+    state.userEditedFilename = isCustom;
+    $("btn-reset-filename").classList.toggle("hidden", !isCustom);
+  });
+  $("btn-reset-filename").addEventListener("click", () => {
+    resetFilenameOverride();
+    $("input-filename").focus();
   });
 
   $("btn-reconnect").addEventListener("click", async () => {
