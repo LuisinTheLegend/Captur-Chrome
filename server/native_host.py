@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-HOST_VERSION = "1.5.0"
+HOST_VERSION = "1.5.1"
 DEFAULT_PORT = 9847
 DEFAULT_IDLE_TIMEOUT = 600
 SERVER_DIR = Path(__file__).resolve().parent

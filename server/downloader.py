@@ -45,6 +45,7 @@ from transcriber import (
     format_transcript_document,
     is_valid_model_id,
     list_gemini_models,
+    summarize_transcript_with_gemini,
     transcribe_audio_with_gemini,
 )
 
@@ -919,11 +920,60 @@ class DownloadManager:
 
         try:
             title, downloaded_file = self._extract_title_and_run(url, ydl_opts, tmp_dir, recorded)
-            final_ext = downloaded_file.suffix.lstrip(".") or fmt
+            if cancel_event.is_set():
+                raise DownloadCancelled()
             resolved_title = _resolve_title(title, payload.get("title"), custom_filename=custom_filename)
-            stem = sanitize_filename(_strip_matching_ext(resolved_title, final_ext))
-            final_path = unique_filepath(out_dir, stem, final_ext)
-            shutil.move(str(downloaded_file), str(final_path))
+            actual_ext = downloaded_file.suffix.lstrip(".").lower()
+            stem = sanitize_filename(_strip_matching_ext(resolved_title, fmt))
+            final_path = unique_filepath(out_dir, stem, fmt)
+
+            if actual_ext == fmt:
+                shutil.move(str(downloaded_file), str(final_path))
+                return final_path
+
+            # Guarantee requested container format even on single-stream downloads (no merge)
+            self._update_job(
+                job_id,
+                status="processing",
+                title=resolved_title,
+                stage=f"Convertendo para {fmt.upper()}...",
+                percent=99.0,
+            )
+            remux_cmd = [ffmpeg_path, "-y", "-i", str(downloaded_file), "-c", "copy"]
+            if fmt == "mp4":
+                remux_cmd.extend(["-movflags", "+faststart"])
+            remux_cmd.append(str(final_path))
+            res = _run_ffmpeg(remux_cmd)
+            if res.returncode != 0 or not final_path.exists() or final_path.stat().st_size == 0:
+                if final_path.exists():
+                    final_path.unlink(missing_ok=True)
+                if fmt == "mp4":
+                    transcode_cmd = [
+                        ffmpeg_path,
+                        "-y",
+                        "-i",
+                        str(downloaded_file),
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "fast",
+                        "-crf",
+                        "20",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        "-movflags",
+                        "+faststart",
+                        str(final_path),
+                    ]
+                    res2 = _run_ffmpeg(transcode_cmd)
+                    if res2.returncode != 0 or not final_path.exists() or final_path.stat().st_size == 0:
+                        raise RuntimeError(f"Falha ao converter vídeo para MP4: {res2.stderr[-300:]}")
+                else:
+                    raise RuntimeError(f"Falha ao converter vídeo para MKV: {res.stderr[-300:]}")
             return final_path
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -976,11 +1026,60 @@ class DownloadManager:
 
         try:
             title, downloaded_file = self._extract_title_and_run(url, ydl_opts, tmp_dir, recorded)
-            final_ext = downloaded_file.suffix.lstrip(".") or fmt
+            if cancel_event.is_set():
+                raise DownloadCancelled()
             resolved_title = _resolve_title(title, payload.get("title"), custom_filename=custom_filename)
-            stem = sanitize_filename(_strip_matching_ext(resolved_title, final_ext))
-            final_path = unique_filepath(out_dir, stem, final_ext)
-            shutil.move(str(downloaded_file), str(final_path))
+            actual_ext = downloaded_file.suffix.lstrip(".").lower()
+            stem = sanitize_filename(_strip_matching_ext(resolved_title, fmt))
+            final_path = unique_filepath(out_dir, stem, fmt)
+
+            if actual_ext == fmt:
+                shutil.move(str(downloaded_file), str(final_path))
+                return final_path
+
+            # Guarantee requested container format even on single-stream downloads (no merge)
+            self._update_job(
+                job_id,
+                status="processing",
+                title=resolved_title,
+                stage=f"Convertendo para {fmt.upper()}...",
+                percent=99.0,
+            )
+            remux_cmd = [ffmpeg_path, "-y", "-i", str(downloaded_file), "-c", "copy"]
+            if fmt == "mp4":
+                remux_cmd.extend(["-movflags", "+faststart"])
+            remux_cmd.append(str(final_path))
+            res = _run_ffmpeg(remux_cmd)
+            if res.returncode != 0 or not final_path.exists() or final_path.stat().st_size == 0:
+                if final_path.exists():
+                    final_path.unlink(missing_ok=True)
+                if fmt == "mp4":
+                    transcode_cmd = [
+                        ffmpeg_path,
+                        "-y",
+                        "-i",
+                        str(downloaded_file),
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "fast",
+                        "-crf",
+                        "20",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        "-movflags",
+                        "+faststart",
+                        str(final_path),
+                    ]
+                    res2 = _run_ffmpeg(transcode_cmd)
+                    if res2.returncode != 0 or not final_path.exists() or final_path.stat().st_size == 0:
+                        raise RuntimeError(f"Falha ao converter vídeo para MP4: {res2.stderr[-300:]}")
+                else:
+                    raise RuntimeError(f"Falha ao converter vídeo para MKV: {res.stderr[-300:]}")
             return final_path
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1028,6 +1127,8 @@ class DownloadManager:
             ydl_opts["cookiefile"] = str(cookie_path)
         if fmt == "mp4":
             ydl_opts["format_sort"] = ["vcodec:h264", "ext:mp4"]
+        elif fmt == "webm":
+            ydl_opts["format_sort"] = ["ext:webm", "vcodec:vp9"]
 
         try:
             title, downloaded_file = self._extract_title_and_run(url, ydl_opts, tmp_dir, recorded)
@@ -1264,6 +1365,11 @@ class DownloadManager:
         subtitle_url = str(payload.get("subtitle_url") or "").strip()
         custom_filename = str(payload.get("custom_filename") or "").strip()
         cookies = payload.get("cookies")
+        self._update_job(job_id, style=style)
+        self._log(
+            f"[job {job_id}] transcribe start: style={style}, format={fmt}, "
+            f"model={model}, prefer_subtitles={prefer_subtitles}, has_sub_url={bool(subtitle_url)}"
+        )
 
         # Path A: optional ready subtitle (.vtt/.srt) without calling Gemini API
         if prefer_subtitles and subtitle_url:
@@ -1287,7 +1393,10 @@ class DownloadManager:
                 req = urllib.request.Request(clean_sub_url, headers=sub_headers)
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     raw_sub = resp.read().decode("utf-8", errors="replace")
-                cleaned_sub = clean_subtitle_text(raw_sub)
+                cleaned_sub = clean_subtitle_text(
+                    raw_sub,
+                    include_timestamps=(style == "timestamps"),
+                )
                 if cleaned_sub:
                     resolved_title = _resolve_title(
                         "",
@@ -1295,17 +1404,47 @@ class DownloadManager:
                         fallback="transcricao",
                         custom_filename=custom_filename,
                     )
+                    final_text = cleaned_sub
+                    model_label = "Legenda da página (.vtt/.srt)"
+                    if style == "summary":
+                        api_key_sub = get_gemini_api_key()
+                        if not api_key_sub:
+                            raise ValueError(
+                                "Para gerar 'Completa + resumo', configure sua chave da API do Gemini em Configurações (⚙)."
+                            )
+
+                        def on_sub_progress(pct: float, stage: str) -> None:
+                            self._update_job(job_id, status="processing", percent=round(pct, 1), stage=stage)
+
+                        def check_sub_cancel() -> None:
+                            if cancel_event.is_set():
+                                raise DownloadCancelled()
+
+                        summary_block = summarize_transcript_with_gemini(
+                            transcript_text=cleaned_sub,
+                            api_key=api_key_sub,
+                            model=model,
+                            language=language,
+                            title=resolved_title,
+                            progress_cb=on_sub_progress,
+                            cancel_check=check_sub_cancel,
+                        )
+                        final_text = f"{cleaned_sub}\n\n{summary_block}".strip()
+                        model_label = f"Legenda da página (.vtt/.srt) + Google Gemini ({model})"
+
                     doc = format_transcript_document(
                         title=resolved_title,
                         source_url=url,
-                        text=cleaned_sub,
+                        text=final_text,
                         fmt=fmt,
-                        model_label="Legenda da página (.vtt/.srt)",
+                        model_label=model_label,
                     )
                     stem = sanitize_filename(_strip_matching_ext(resolved_title, fmt), fallback="transcricao")
                     final_path = unique_filepath(out_dir, stem, fmt)
                     final_path.write_text(doc, encoding="utf-8")
                     return final_path
+            except (DownloadCancelled, ValueError):
+                raise
             except Exception:
                 pass
 

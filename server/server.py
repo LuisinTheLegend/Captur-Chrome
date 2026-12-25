@@ -27,7 +27,7 @@ from downloader import (
     update_settings,
 )
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9847
 

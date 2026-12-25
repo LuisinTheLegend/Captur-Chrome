@@ -32,11 +32,16 @@ const state = {
   geminiModel: "",
   loadedLocalGeminiModel: false,
   userChangedGeminiModel: false,
+  userChangedTranscribeStyle: false,
+  userChangedTranscribeFormat: false,
+  userChangedTranscribeLanguage: false,
   lastWakeError: "",
   recordingState: { active: false, status: "idle" },
   recTimerId: null,
   autoFilename: "",
   userEditedFilename: false,
+  autoFrameTimestamp: "00:00",
+  userEditedFrameTimestamp: false,
 };
 
 const DEFAULT_OFFLINE_TEXT =
@@ -711,7 +716,11 @@ async function fetchTabMediaAndFrames() {
       state.pageScan = scan;
       const firstVid = (scan.media || []).find((m) => m.tag === "video") || scan.media?.[0];
       if (firstVid && Number.isFinite(firstVid.currentTime) && firstVid.currentTime > 0) {
-        $("img-timestamp").value = formatDuration(firstVid.currentTime) || "00:00";
+        const formattedTs = formatDuration(firstVid.currentTime) || "00:00";
+        state.autoFrameTimestamp = formattedTs;
+        if (!state.userEditedFrameTimestamp) {
+          $("img-timestamp").value = formattedTs;
+        }
       }
       updatePreviewCard({
         title: scan.title || state.activeTabTitle,
@@ -967,9 +976,11 @@ async function handleAudioDownload() {
           state.pageScan?.media?.find((m) => m.tag === "audio" && !m.isBlob)?.src;
     if (directAudio) {
       try {
+        const extMatch = directAudio.match(/\.(m4a|mp3|wav|ogg|opus|aac|flac)(?:[?#]|$)/i);
+        const ext = extMatch ? extMatch[1].toLowerCase() : "mp3";
         const custom = getCustomFilename();
-        const base = custom ? stripMatchingExt(custom, "mp3") : $("preview-title").textContent;
-        const name = `${sanitizeFileBase(base)}.mp3`;
+        const base = custom ? stripMatchingExt(custom, ext) : $("preview-title").textContent;
+        const name = `${sanitizeFileBase(base)}.${ext}`;
         await triggerDirectDownload(directAudio, name);
         setFeedback("Áudio direto iniciado pelo navegador.", "success");
       } catch (err) {
@@ -1033,8 +1044,9 @@ async function handleCaptureFrame() {
   const inputUrl = $("input-url").value.trim();
   const isSameAsActiveTab =
     state.activeTabId && inputUrl && state.activeTabUrl && inputUrl === state.activeTabUrl;
+  const requestedTimestamp = parseTimestampToSeconds($("img-timestamp").value);
 
-  if (isSameAsActiveTab) {
+  if (isSameAsActiveTab && !state.userEditedFrameTimestamp) {
     try {
       let cap = await chrome.runtime.sendMessage({
         type: "CAPTURE_FRAME_ALL_FRAMES",
@@ -1070,7 +1082,7 @@ async function handleCaptureFrame() {
           headers: target.headers,
           mode: "frame",
           format: frameFmt,
-          timestamp: cap.currentTime || parseTimestampToSeconds($("img-timestamp").value),
+          timestamp: cap.currentTime || requestedTimestamp,
         });
         return;
       }
@@ -1081,7 +1093,9 @@ async function handleCaptureFrame() {
 
   if (!(await ensureServerBeforeAction())) {
     setFeedback(
-      "Nenhum vídeo acessível na aba. Execute server\\install-native-host.bat ou start-server.bat.",
+      state.userEditedFrameTimestamp
+        ? "Para capturar um tempo específico (mm:ss), inicie o servidor local (server\\install-native-host.bat ou start-server.bat)."
+        : "Nenhum vídeo acessível na aba. Execute server\\install-native-host.bat ou start-server.bat.",
       "error"
     );
     return;
@@ -1094,7 +1108,7 @@ async function handleCaptureFrame() {
       headers: target.headers,
       mode: "frame",
       format: frameFmt,
-      timestamp: parseTimestampToSeconds($("img-timestamp").value),
+      timestamp: requestedTimestamp,
     });
   } catch (err) {
     setFeedback(err.message, "error");
@@ -1129,10 +1143,12 @@ async function handleThumbnailDownload() {
 
   if (knownThumb) {
     try {
+      const extMatch = knownThumb.match(/\.(png|webp|jpe?g)(?:[?#]|$)/i);
+      const ext = extMatch ? extMatch[1].toLowerCase().replace("jpeg", "jpg") : "jpg";
       const custom = getCustomFilename();
       const name = custom
-        ? `${sanitizeFileBase(stripMatchingExt(custom, "jpg"))}.jpg`
-        : `${sanitizeFileBase($("preview-title").textContent)}_thumb.jpg`;
+        ? `${sanitizeFileBase(stripMatchingExt(custom, ext))}.${ext}`
+        : `${sanitizeFileBase($("preview-title").textContent)}_thumb.${ext}`;
       await triggerDirectDownload(knownThumb, name);
       setFeedback("Thumbnail baixada pelo navegador.", "success");
     } catch (err) {
@@ -1165,7 +1181,8 @@ async function handleTranscribe() {
 
   const useSubtitles = $("chk-tr-subtitles").checked;
   const firstSub = state.tabSubtitles[0];
-  if (!state.geminiConfigured && !(useSubtitles && firstSub)) {
+  const needsGemini = !useSubtitles || !firstSub || $("tr-style").value === "summary";
+  if (!state.geminiConfigured && needsGemini) {
     $("tr-key-alert").classList.remove("hidden");
     $("settings-panel").classList.remove("hidden");
     $("input-gemini-key").focus();
@@ -1178,6 +1195,7 @@ async function handleTranscribe() {
     if (chosenModel) {
       persistSelectedGeminiModel(chosenModel, false);
     }
+    saveTranscribePrefs();
     await startServerDownload({
       url: target.url,
       headers: target.headers,
@@ -1304,6 +1322,9 @@ function renderJobs(jobs) {
             const payload = {};
             const selModel = $("tr-model").value;
             if (selModel) payload.model = selModel;
+            if (state.userChangedTranscribeStyle) payload.style = $("tr-style").value;
+            if (state.userChangedTranscribeFormat) payload.format = $("tr-format").value;
+            if (state.userChangedTranscribeLanguage) payload.language = $("tr-language").value;
             await apiFetch(`/api/jobs/${job.id}/retry`, {
               method: "POST",
               body: JSON.stringify(payload),
@@ -1593,6 +1614,26 @@ async function setupRecorderControls() {
   }
 }
 
+function updateAudioBitrateState() {
+  const isWav = $("audio-format").value === "wav";
+  $("audio-bitrate").disabled = isWav;
+  $("audio-bitrate-group").style.opacity = isWav ? "0.5" : "1";
+}
+
+function saveModePrefs() {
+  const modePrefs = {
+    vaQuality: $("va-quality").value,
+    vaFormat: $("va-format").value,
+    audioFormat: $("audio-format").value,
+    audioBitrate: $("audio-bitrate").value,
+    voQuality: $("vo-quality").value,
+    voFormat: $("vo-format").value,
+    imgFormat: $("img-format").value,
+  };
+  chrome.storage.local.set({ modePrefs }).catch(() => {});
+  return modePrefs;
+}
+
 function setupModeTabs() {
   const tabs = document.querySelectorAll(".mode-tab");
 
@@ -1603,21 +1644,46 @@ function setupModeTabs() {
     });
   });
 
-  $("audio-format").addEventListener("change", (e) => {
-    const isWav = e.target.value === "wav";
-    $("audio-bitrate").disabled = isWav;
-    $("audio-bitrate-group").style.opacity = isWav ? "0.5" : "1";
+  $("audio-format").addEventListener("change", () => {
+    updateAudioBitrateState();
+    saveModePrefs();
   });
 
-  $("tr-format").addEventListener("change", (e) => {
-    const ext = e.target.value === "md" ? ".MD" : ".TXT";
-    $("btn-dl-transcribe").textContent = `Transcrever para ${ext}`;
+  for (const id of ["va-quality", "va-format", "audio-bitrate", "vo-quality", "vo-format", "img-format"]) {
+    $(id).addEventListener("change", () => saveModePrefs());
+  }
+
+  $("img-timestamp").addEventListener("input", (e) => {
+    const val = e.target.value.trim();
+    state.userEditedFrameTimestamp = Boolean(val) && val !== state.autoFrameTimestamp;
   });
+
+  $("tr-format").addEventListener("change", () => {
+    state.userChangedTranscribeFormat = true;
+    updateTranscribeButtonLabel();
+    saveTranscribePrefs();
+  });
+}
+
+function updateTranscribeButtonLabel() {
+  const ext = $("tr-format").value === "md" ? ".MD" : ".TXT";
+  $("btn-dl-transcribe").textContent = `Transcrever para ${ext}`;
+}
+
+function saveTranscribePrefs() {
+  const trPrefs = {
+    style: $("tr-style").value,
+    format: $("tr-format").value,
+    language: $("tr-language").value,
+    preferSubtitles: $("chk-tr-subtitles").checked,
+  };
+  chrome.storage.local.set({ trPrefs }).catch(() => {});
+  return trPrefs;
 }
 
 async function loadSettings() {
   try {
-    const stored = await chrome.storage.local.get(["saveAsDirect", "lastGeminiModel"]);
+    const stored = await chrome.storage.local.get(["saveAsDirect", "lastGeminiModel", "trPrefs", "modePrefs"]);
     state.saveAsDirect = Boolean(stored.saveAsDirect);
     $("chk-save-as").checked = state.saveAsDirect;
     if (typeof stored.lastGeminiModel === "string" && stored.lastGeminiModel.trim()) {
@@ -1627,9 +1693,54 @@ async function loadSettings() {
       ensureSelectHasOption($("select-default-gemini-model"), savedModel);
       ensureSelectHasOption($("tr-model"), savedModel);
     }
+    const modePrefs = stored.modePrefs;
+    if (modePrefs && typeof modePrefs === "object") {
+      const applyIfOption = (id, val) => {
+        const sel = $(id);
+        if (sel && typeof val === "string" && Array.from(sel.options).some((o) => o.value === val)) {
+          sel.value = val;
+        }
+      };
+      applyIfOption("va-quality", modePrefs.vaQuality);
+      applyIfOption("va-format", modePrefs.vaFormat);
+      applyIfOption("audio-format", modePrefs.audioFormat);
+      applyIfOption("audio-bitrate", modePrefs.audioBitrate);
+      applyIfOption("vo-quality", modePrefs.voQuality);
+      applyIfOption("vo-format", modePrefs.voFormat);
+      applyIfOption("img-format", modePrefs.imgFormat);
+      updateAudioBitrateState();
+    }
+    const trPrefs = stored.trPrefs;
+    if (trPrefs && typeof trPrefs === "object") {
+      if (["clean", "timestamps", "summary"].includes(trPrefs.style)) {
+        $("tr-style").value = trPrefs.style;
+      }
+      if (["txt", "md"].includes(trPrefs.format)) {
+        $("tr-format").value = trPrefs.format;
+      }
+      if (["pt-BR", "auto", "en"].includes(trPrefs.language)) {
+        $("tr-language").value = trPrefs.language;
+      }
+      if (typeof trPrefs.preferSubtitles === "boolean") {
+        $("chk-tr-subtitles").checked = trPrefs.preferSubtitles;
+      }
+      updateTranscribeButtonLabel();
+    }
   } catch {
     // Ignore storage errors
   }
+
+  $("tr-style").addEventListener("change", () => {
+    state.userChangedTranscribeStyle = true;
+    saveTranscribePrefs();
+  });
+  $("tr-language").addEventListener("change", () => {
+    state.userChangedTranscribeLanguage = true;
+    saveTranscribePrefs();
+  });
+  $("chk-tr-subtitles").addEventListener("change", () => {
+    saveTranscribePrefs();
+  });
 
   $("btn-settings").addEventListener("click", () => {
     $("settings-panel").classList.toggle("hidden");
