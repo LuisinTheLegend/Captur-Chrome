@@ -656,11 +656,16 @@ segunda frase depois de cinquenta segundos
         self.assertEqual(self.mock_origin.deletes, 1)
         self.assertEqual(len(self.mock_origin.gemini_requests), 2)
         self.assertIn("inglês", self.mock_origin.gemini_requests[0]["contents"][0]["parts"][1]["text"])
-        self.assertIn("systemInstruction", self.mock_origin.gemini_requests[0])
+        self.assertNotIn("systemInstruction", self.mock_origin.gemini_requests[0])
+        self.assertNotIn("systemInstruction", self.mock_origin.gemini_requests[1])
+        self.assertIn("[MM:SS]", self.mock_origin.gemini_requests[0]["contents"][0]["parts"][1]["text"])
+        self.assertIn("DEVE iniciar TODOS os parágrafos", self.mock_origin.gemini_requests[0]["contents"][0]["parts"][1]["text"])
         self.assertEqual(
             self.mock_origin.gemini_requests[1]["generationConfig"]["responseMimeType"],
             "application/json",
         )
+        self.assertNotIn("maxOutputTokens", self.mock_origin.gemini_requests[0]["generationConfig"])
+        self.assertNotIn("maxOutputTokens", self.mock_origin.gemini_requests[1]["generationConfig"])
         self.assertIn("[00:00] Primeira parte falada.", content)
         self.assertIn("[00:02] Segunda parte falada.", content)
 
@@ -688,6 +693,109 @@ segunda frase depois de cinquenta segundos
         self.assertIn("[00:00] Parte 1 início.", multi)
         self.assertIn("[30:00] Parte 2 início.", multi)
         self.assertIn("[33:20] Parte 2 fim.", multi)
+
+    def test_gemini_compatibility_and_error_translation(self) -> None:
+        import io
+
+        # 1. HTTP 400 mentioning "key" in a non-API-key error must surface the real message
+        err_schema = urllib.error.HTTPError(
+            url="https://mock.local/v1beta/models/x:generateContent",
+            code=400,
+            msg="Bad Request",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(json.dumps({
+                "error": {"message": "Unknown key 'responseSchema' in generationConfig"}
+            }).encode("utf-8")),
+        )
+        try:
+            msg_schema = transcriber._translate_gemini_http_error(err_schema)
+        finally:
+            err_schema.close()
+        self.assertIn("Unknown key 'responseSchema'", msg_schema)
+        self.assertNotIn("Chave da API do Gemini inválida", msg_schema)
+
+        err_api_key = urllib.error.HTTPError(
+            url="https://mock.local/v1beta/models/x:generateContent",
+            code=400,
+            msg="Bad Request",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(json.dumps({
+                "error": {"message": "API key not valid. Please pass a valid API key."}
+            }).encode("utf-8")),
+        )
+        try:
+            msg_key = transcriber._translate_gemini_http_error(err_api_key)
+        finally:
+            err_api_key.close()
+        self.assertIn("Chave da API do Gemini inválida", msg_key)
+
+        # 2. list_gemini_models filters incompatible legacy/special models
+        fake_models_payload = {
+            "models": [
+                {"name": "models/gemini-pro", "displayName": "Gemini Pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-1.0-pro", "displayName": "Gemini 1.0 Pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-deep-research-preview", "displayName": "Deep Research", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-customtools", "displayName": "Custom Tools", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.0-flash-tts", "displayName": "TTS", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3-flash-preview", "displayName": "Gemini 3 Flash Preview", "supportedGenerationMethods": ["generateContent"]},
+            ]
+        }
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(fake_models_payload).encode("utf-8")
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+            models = transcriber.list_gemini_models("test-fake-key")
+        ids = [m["id"] for m in models]
+        self.assertIn("gemini-2.5-flash", ids)
+        self.assertIn("gemini-3-flash-preview", ids)
+        for excluded in (
+            "gemini-pro",
+            "gemini-1.0-pro",
+            "gemini-deep-research-preview",
+            "gemini-2.5-flash-customtools",
+            "gemini-2.0-flash-tts",
+        ):
+            self.assertNotIn(excluded, ids)
+
+        # 3. If structured JSON fallback returns HTTP 400 (model rejects responseSchema), plain-text retry recovers timestamps
+        c1 = self.out_dir / "fallback_plain.mp3"
+        c1.write_bytes(b"mp3_chunk")
+        fake_uploaded = {"name": "files/fb_1", "uri": "https://mock.local/files/fb_1", "mimeType": "audio/mpeg"}
+        with mock.patch.object(transcriber, "_upload_file_to_gemini", return_value=fake_uploaded), \
+                mock.patch.object(transcriber, "_delete_gemini_file"), \
+                mock.patch.object(transcriber, "_probe_duration_seconds", return_value=180.0), \
+                mock.patch.object(
+                    transcriber,
+                    "_call_gemini_generate_content",
+                    side_effect=[
+                        "Texto corrido sem nenhum timestamp.",
+                        transcriber.GeminiAPIError("responseSchema not supported", status_code=400, retryable=False),
+                        "[00:00] Primeiro parágrafo recuperado.\n\n[01:15] Segundo parágrafo recuperado.",
+                    ],
+                ) as mock_gen:
+            recovered = transcriber.transcribe_audio_with_gemini(
+                audio_path=c1,
+                ffmpeg_path=self.ffmpeg_path,
+                tmp_dir=self.out_dir,
+                api_key="test-fake-key",
+                model="gemini-2.5-flash",
+                style="timestamps",
+                language="pt-BR",
+                existing_chunks=[c1],
+                retry_delays=(0.0,),
+            )
+        self.assertEqual(mock_gen.call_count, 3)
+        self.assertIn("[00:00] Primeiro parágrafo recuperado.", recovered)
+        self.assertIn("[01:15] Segundo parágrafo recuperado.", recovered)
 
     # ------------------------------------------------------------------
     # Mode 6: Screen Recording + Full HTTP Server Security & Lifecycle

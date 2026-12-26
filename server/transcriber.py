@@ -115,6 +115,10 @@ EXCLUDE_MODEL_TOKENS = (
     "audio-dialog",
     "native-audio",
     "live",
+    "deep-research",
+    "customtools",
+    "vision",
+    "gemini-1.0",
 )
 
 
@@ -148,6 +152,8 @@ def list_gemini_models(api_key: str) -> list[dict[str, str]]:
             continue
         low = model_id.lower()
         if not low.startswith("gemini-"):
+            continue
+        if low in ("gemini-pro", "gemini-pro-vision"):
             continue
         if any(tok in low for tok in EXCLUDE_MODEL_TOKENS):
             continue
@@ -261,7 +267,8 @@ def _translate_gemini_http_error(err: urllib.error.HTTPError) -> str:
         body = ""
 
     low = body.lower()
-    if err.code in (400, 401, 403) and ("api key" in low or "permission" in low or "key" in low):
+    is_key_err = any(tok in low for tok in ("api key", "api_key", "api-key", "api_key_invalid"))
+    if err.code in (401, 403) or (err.code == 400 and is_key_err):
         return "Chave da API do Gemini inválida ou sem permissão. Verifique em Configurações (⚙)."
     if err.code == 429:
         return "Limite de requisições ou cota da API do Gemini atingido. Aguarde um momento e tente novamente."
@@ -673,7 +680,12 @@ def build_prompt(
             "Não resuma, não invente conteúdo e retorne apenas o texto transcrito."
         )
 
-    return "\n".join(p for p in (lang_note, part_note, style_inst) if p)
+    parts = (
+        [TIMESTAMPS_SYSTEM_INSTRUCTION, lang_note, part_note, style_inst]
+        if style == "timestamps"
+        else [lang_note, part_note, style_inst]
+    )
+    return "\n".join(p for p in parts if p)
 
 
 def _build_timestamps_json_prompt(
@@ -701,7 +713,7 @@ def _build_timestamps_json_prompt(
         "início deste áudio (começando em 00:00) e o campo 'text' com a transcrição completa e fiel, "
         "sem resumir nem omitir detalhes, números, fórmulas ou siglas técnicas."
     )
-    return "\n".join(p for p in (lang_note, part_note, inst) if p)
+    return "\n".join(p for p in (TIMESTAMPS_SYSTEM_INSTRUCTION, lang_note, part_note, inst) if p)
 
 
 def _call_gemini_generate_content(
@@ -710,7 +722,6 @@ def _call_gemini_generate_content(
     prompt: str,
     api_key: str,
     model: str,
-    system_instruction: str | None = None,
     response_mime_type: str | None = None,
     response_schema: dict[str, Any] | None = None,
 ) -> str:
@@ -721,7 +732,6 @@ def _call_gemini_generate_content(
 
     gen_cfg: dict[str, Any] = {
         "temperature": 0.1,
-        "maxOutputTokens": 65536,
     }
     if response_mime_type:
         gen_cfg["responseMimeType"] = response_mime_type
@@ -737,8 +747,6 @@ def _call_gemini_generate_content(
         "contents": [{"parts": req_parts}],
         "generationConfig": gen_cfg,
     }
-    if system_instruction:
-        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
     req = urllib.request.Request(
         url,
@@ -776,7 +784,14 @@ def _call_gemini_generate_content(
 
     joined = "\n".join(texts or fallback_texts).strip()
     if not joined:
-        raise RuntimeError("O Gemini retornou uma resposta vazia para este trecho de áudio.")
+        reasons: list[str] = []
+        if candidates and candidates[0].get("finishReason"):
+            reasons.append(f"finishReason={candidates[0]['finishReason']}")
+        block_reason = (data.get("promptFeedback") or {}).get("blockReason")
+        if block_reason:
+            reasons.append(f"blockReason={block_reason}")
+        suffix = f" ({', '.join(reasons)})" if reasons else ""
+        raise RuntimeError(f"O Gemini retornou uma resposta vazia para este trecho de áudio{suffix}.")
     return joined
 
 
@@ -895,15 +910,13 @@ def transcribe_audio_with_gemini(
                 total_chunks=total,
                 title=title,
             )
-            sys_inst = TIMESTAMPS_SYSTEM_INSTRUCTION if style == "timestamps" else None
             chunk_text = _retry_gemini_call(
-                lambda ru=remote_uri, rm=remote_mime, pr=prompt, si=sys_inst: _call_gemini_generate_content(
+                lambda ru=remote_uri, rm=remote_mime, pr=prompt: _call_gemini_generate_content(
                     file_uri=ru,
                     mime_type=rm,
                     prompt=pr,
                     api_key=api_key.strip(),
                     model=model,
-                    system_instruction=si,
                 ),
                 progress_cb=progress_cb,
                 cancel_check=cancel_check,
@@ -923,9 +936,10 @@ def transcribe_audio_with_gemini(
                 if ts_count < min_expected:
                     if cancel_check:
                         cancel_check()
+                    fb_pct = min(96.0, base_pct + (32.0 / total))
                     if progress_cb:
                         progress_cb(
-                            min(96.0, base_pct + (32.0 / total)),
+                            fb_pct,
                             f"Reforçando timestamps com Gemini ({idx}/{total})...",
                         )
                     json_prompt = _build_timestamps_json_prompt(
@@ -934,6 +948,7 @@ def transcribe_audio_with_gemini(
                         total_chunks=total,
                         title=title,
                     )
+                    rendered = ""
                     try:
                         raw_json = _retry_gemini_call(
                             lambda ru=remote_uri, rm=remote_mime, pr=json_prompt: _call_gemini_generate_content(
@@ -942,28 +957,52 @@ def transcribe_audio_with_gemini(
                                 prompt=pr,
                                 api_key=api_key.strip(),
                                 model=model,
-                                system_instruction=TIMESTAMPS_SYSTEM_INSTRUCTION,
                                 response_mime_type="application/json",
                                 response_schema=TIMESTAMPS_RESPONSE_SCHEMA,
                             ),
                             progress_cb=progress_cb,
                             cancel_check=cancel_check,
-                            base_pct=min(96.0, base_pct + (32.0 / total)),
+                            base_pct=fb_pct,
                             step_label="transcrição estruturada com timestamps",
                             retry_delays=retry_delays,
                         )
                         rendered = _format_timestamp_segments_json(raw_json)
-                        if rendered:
-                            fb_text, fb_count = normalize_and_offset_timestamps(
-                                rendered,
-                                offset_seconds=offset_sec,
-                            )
-                            if fb_text and fb_count > ts_count:
-                                normalized_text = fb_text
-                                ts_count = fb_count
                     except Exception:
                         if cancel_check:
                             cancel_check()
+                        retry_prompt = (
+                            f"{prompt}\n\n"
+                            "ATENÇÃO: sua resposta anterior veio sem marcadores de tempo [MM:SS]. "
+                            "Reescreva a transcrição COMPLETA iniciando OBRIGATORIAMENTE todos os "
+                            "parágrafos com [MM:SS] (ou [HH:MM:SS]), começando em [00:00]."
+                        )
+                        try:
+                            rendered = _retry_gemini_call(
+                                lambda ru=remote_uri, rm=remote_mime, pr=retry_prompt: _call_gemini_generate_content(
+                                    file_uri=ru,
+                                    mime_type=rm,
+                                    prompt=pr,
+                                    api_key=api_key.strip(),
+                                    model=model,
+                                ),
+                                progress_cb=progress_cb,
+                                cancel_check=cancel_check,
+                                base_pct=fb_pct,
+                                step_label="transcrição com timestamps (texto)",
+                                retry_delays=retry_delays,
+                            )
+                        except Exception:
+                            if cancel_check:
+                                cancel_check()
+                            rendered = ""
+                    if rendered:
+                        fb_text, fb_count = normalize_and_offset_timestamps(
+                            rendered,
+                            offset_seconds=offset_sec,
+                        )
+                        if fb_text and fb_count > ts_count:
+                            normalized_text = fb_text
+                            ts_count = fb_count
                 chunk_text = normalized_text
 
             if on_chunk_done:
