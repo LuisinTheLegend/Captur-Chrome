@@ -25,6 +25,7 @@ const state = {
   analyzedInfo: null,
   selectedSourceUrl: "",
   selectedSourceKind: "page",
+  userSelectedSource: false,
   sourceMetaByUrl: new Map(),
   pollTimer: null,
   saveAsDirect: false,
@@ -68,19 +69,75 @@ function normalizeCandidateUrl(rawUrl) {
   return rawUrl;
 }
 
+const PREVIEW_HINT_RE =
+  /(^|[\/_\-.?&=])(preview|smart[_-]?autoplay|autoplay|teaser|trailer|thumb(nail)?s?|storyboard|sprite|sample|bumper|preroll|pre[_-]?roll|loop|clip|short)([\/_\-.?&=]|$)/i;
+
+function formatSourceShortName(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    const host = parsed.hostname.length > 22 ? `${parsed.hostname.slice(0, 20)}…` : parsed.hostname;
+    if (parts.length) {
+      const last = decodeURIComponent(parts[parts.length - 1]).slice(0, 28);
+      const prev = parts.length >= 2 ? decodeURIComponent(parts[parts.length - 2]) : "";
+      const tail = prev && prev.length <= 20 ? `${prev}/${last}` : last;
+      return `${tail} · ${host}`;
+    }
+    return host;
+  } catch {
+    return String(rawUrl || "").slice(0, 40);
+  }
+}
+
 function classifyPerfUrl(rawUrl) {
   const url = normalizeCandidateUrl(rawUrl);
   if (/\.m3u8(\?|#|\/|$)/i.test(url) || (/(\/hls\/|manifest)/i.test(url) && /m3u8/i.test(url))) {
-    return { url, kind: "stream", label: "Stream HLS (.m3u8)" };
+    if (PREVIEW_HINT_RE.test(url)) {
+      return { url, kind: "stream", priority: 35, label: "Preview / Autoplay (.m3u8)" };
+    }
+    if (/(^|[\/_\-.])(audio|a\d+|_a)(\.|[\/_\-]|$)|\/audio\//i.test(url)) {
+      return { url, kind: "stream", priority: 55, label: "Stream HLS Áudio (.m3u8)" };
+    }
+    if (
+      /(^|[\/_\-.])(2160|1440|1080|720|540|480|360|240|144)p?([\/_\-.]|$)|chunklist|video[_-]?\d|variant|rendition|media[_-]?\d/i.test(
+        url
+      ) ||
+      /(^|[\/_\-.])video\.m3u8(\?|#|$)/i.test(url)
+    ) {
+      return { url, kind: "stream", priority: 95, label: "Stream HLS Variante (.m3u8)" };
+    }
+    if (/(master|manifest|main|abr)(\.|[\/_\-]|$)/i.test(url)) {
+      return { url, kind: "stream", priority: 115, label: "Stream HLS Principal (.m3u8)" };
+    }
+    if (/(playlist|index|hls)(\.|[\/_\-]|$)/i.test(url)) {
+      return { url, kind: "stream", priority: 110, label: "Stream HLS Principal (.m3u8)" };
+    }
+    return { url, kind: "stream", priority: 100, label: "Stream HLS (.m3u8)" };
   }
   if (/\.mpd(\?|#|\/|$)/i.test(url)) {
-    return { url, kind: "stream", label: "Stream DASH (.mpd)" };
+    if (PREVIEW_HINT_RE.test(url)) {
+      return { url, kind: "stream", priority: 35, label: "Preview / Autoplay (.mpd)" };
+    }
+    return { url, kind: "stream", priority: 105, label: "Stream DASH (.mpd)" };
   }
-  if (/vimeo|wistia|mediadelivery|videodelivery|cloudflarestream|stream\.mux\.com|pandavideo/i.test(url)) {
-    return { url, kind: "embed", label: "Player/Stream incorporado" };
+  if (
+    /(player[-a-z0-9]*\.tv\.pandavideo\.com\.br\/embed|player\.vimeo\.com\/video\/|fast\.wistia\.(net|com)\/embed\/|iframe\.mediadelivery\.net\/embed\/|iframe\.videodelivery\.net\/|cloudflarestream\.com\/.*\/iframe|stream\.mux\.com|youtube(-nocookie)?\.com\/embed\/)/i.test(
+      url
+    )
+  ) {
+    return { url, kind: "embed", priority: 60, label: "Player/Stream incorporado" };
   }
   if (/\.(mp4|webm|mov|m4v|bin)(\?|#|\/|$)/i.test(url)) {
-    return { url, kind: "direct_video", label: "Vídeo direto" };
+    if (PREVIEW_HINT_RE.test(url)) {
+      return { url, kind: "direct_video", priority: 35, label: "Preview direto" };
+    }
+    const isWistiaBin = /embed-ssl\.wistia\.com\/deliveries\/[a-zA-Z0-9]+\.bin/i.test(url);
+    return {
+      url,
+      kind: "direct_video",
+      priority: isWistiaBin ? 92 : 88,
+      label: isWistiaBin ? "Vídeo Wistia (.bin)" : "Vídeo direto",
+    };
   }
   return null;
 }
@@ -519,6 +576,15 @@ function updateDiagnosticsBox() {
   } else {
     lines.push(`Rede capturada: ${state.sniffedMedia.length} | Varredura de aba indisponível`);
   }
+  const detectedUrls = Array.from(state.sourceMetaByUrl.values())
+    .filter((m) => m.kind !== "page")
+    .slice(0, 6);
+  if (detectedUrls.length) {
+    lines.push("Fontes:");
+    for (const m of detectedUrls) {
+      lines.push(`- [${m.priority ?? 0}] ${formatSourceShortName(m.url)}`);
+    }
+  }
   box.textContent = lines.join("\n");
 }
 
@@ -529,13 +595,31 @@ function refreshSourcesStrip() {
 
   const pageUrl = $("input-url").value.trim() || state.activeTabUrl;
   const detectedOptions = [];
-  const seenUrls = new Set();
+  const byUrl = new Map();
 
   const pushUnique = (item) => {
-    if (!item.url || seenUrls.has(item.url)) return;
-    seenUrls.add(item.url);
+    if (!item.url) return;
+    const existing = byUrl.get(item.url);
+    if (existing) {
+      if ((item.priority || 0) > (existing.priority || 0)) {
+        existing.priority = item.priority;
+        existing.kind = item.kind;
+        existing.label = item.label;
+      }
+      if (!existing.headers && item.headers) {
+        existing.headers = item.headers;
+      }
+      return;
+    }
+    byUrl.set(item.url, item);
     detectedOptions.push(item);
   };
+
+  const framesWithVideo = new Set(
+    ((state.pageScan && state.pageScan.media) || [])
+      .filter((m) => m.tag === "video" && m.frameUrl)
+      .map((m) => m.frameUrl)
+  );
 
   // 1. Sniffed network streams (HLS/DASH/embeds/MP4/audio sorted by priority)
   for (const item of state.sniffedMedia) {
@@ -547,9 +631,12 @@ function refreshSourcesStrip() {
           : item.kind === "embed"
             ? "embed"
             : "stream";
+    const defaultPriority =
+      kind === "stream" ? 100 : kind === "direct_video" ? 88 : kind === "embed" ? 60 : 40;
     pushUnique({
       url: item.url,
       kind,
+      priority: Number.isFinite(item.priority) ? item.priority : defaultPriority,
       headers: item.headers || undefined,
       label: `[Detectado] ${item.label} — ${item.shortName}`,
     });
@@ -560,17 +647,12 @@ function refreshSourcesStrip() {
     for (const pm of state.pageScan.perfMedia) {
       const classified = classifyPerfUrl(pm.url);
       if (!classified) continue;
-      let host = classified.url;
-      try {
-        host = new URL(classified.url).hostname;
-      } catch {
-        // ignore
-      }
       pushUnique({
         url: classified.url,
         kind: classified.kind,
+        priority: classified.priority,
         headers: pm.frameUrl ? { Referer: pm.frameUrl } : undefined,
-        label: `[Detectado] ${classified.label} — ${host}`,
+        label: `[Detectado] ${classified.label} — ${formatSourceShortName(classified.url)}`,
       });
     }
   }
@@ -589,6 +671,7 @@ function refreshSourcesStrip() {
         pushUnique({
           url,
           kind: "embed",
+          priority: framesWithVideo.has(url) ? 70 : 60,
           headers: emb.referer ? { Referer: emb.referer } : state.activeTabUrl ? { Referer: state.activeTabUrl } : undefined,
           label: `[Detectado] Player incorporado (${host})`,
         });
@@ -601,9 +684,11 @@ function refreshSourcesStrip() {
     for (const item of state.pageScan.media) {
       if (item.src && !item.isBlob && /^https?:\/\//i.test(item.src)) {
         const resLabel = item.height ? ` (${item.width}x${item.height})` : "";
+        const isAudio = item.tag === "audio";
         pushUnique({
           url: item.src,
-          kind: item.tag === "audio" ? "direct_audio" : "direct_video",
+          kind: isAudio ? "direct_audio" : "direct_video",
+          priority: isAudio ? 40 : 88,
           headers: item.frameUrl ? { Referer: item.frameUrl } : undefined,
           label: `[Detectado] Elemento <${item.tag}>${resLabel}`,
         });
@@ -611,17 +696,24 @@ function refreshSourcesStrip() {
     }
   }
 
+  // Always rank real streams (.m3u8/.mpd/.mp4) above passive iframe embeds
+  detectedOptions.sort((a, b) => (b.priority || 0) - (a.priority || 0));
+
   const pageOption =
     pageUrl && /^https?:\/\//i.test(pageUrl)
       ? {
           url: pageUrl,
           kind: "page",
+          priority: 0,
           headers: undefined,
           label: "Página principal (com sessão/cookies do navegador)",
         }
       : null;
 
   const isPublic = isKnownPublicHost(pageUrl);
+  const hasRealStream = detectedOptions.some((o) =>
+    ["stream", "direct_video"].includes(o.kind)
+  );
   const hasPlayableDetected = detectedOptions.some((o) =>
     ["stream", "embed", "direct_video"].includes(o.kind)
   );
@@ -630,7 +722,7 @@ function refreshSourcesStrip() {
   const orderedOptions = [];
   if (!isPublic && hasPlayableDetected) {
     orderedOptions.push(...detectedOptions);
-    if (pageOption && !seenUrls.has(pageOption.url)) orderedOptions.push(pageOption);
+    if (pageOption && !byUrl.has(pageOption.url)) orderedOptions.push(pageOption);
   } else {
     if (pageOption) orderedOptions.push(pageOption);
     orderedOptions.push(...detectedOptions);
@@ -659,11 +751,15 @@ function refreshSourcesStrip() {
 
   const shouldShowStrip = orderedOptions.length > 1 || (!isPublic && /^https?:\/\//i.test(pageUrl));
   strip.classList.toggle("hidden", !shouldShowStrip);
-  hint.classList.toggle("hidden", isPublic || hasPlayableDetected || !/^https?:\/\//i.test(pageUrl));
+  hint.classList.toggle("hidden", isPublic || hasRealStream || !/^https?:\/\//i.test(pageUrl));
 
-  state.selectedSourceUrl = orderedOptions[0].url;
-  state.selectedSourceKind = orderedOptions[0].kind;
-  select.value = orderedOptions[0].url;
+  const chosen =
+    state.userSelectedSource && state.sourceMetaByUrl.has(state.selectedSourceUrl)
+      ? state.sourceMetaByUrl.get(state.selectedSourceUrl)
+      : orderedOptions[0];
+  state.selectedSourceUrl = chosen.url;
+  state.selectedSourceKind = chosen.kind;
+  select.value = chosen.url;
 }
 
 async function fetchTabMediaAndFrames() {
@@ -791,7 +887,22 @@ async function getScopedCookiesForRequest(targetUrl, extraReferer) {
   }
 }
 
-async function analyzeCurrentUrl(silent = false, allowStreamFallback = true) {
+async function fetchAnalyzeInfo(url, targetHeaders) {
+  const cookies = await getScopedCookiesForRequest(url, targetHeaders?.Referer);
+  const res = await apiFetch("/api/analyze", {
+    method: "POST",
+    body: JSON.stringify({
+      url,
+      referer: state.activeTabUrl || undefined,
+      user_agent: navigator.userAgent,
+      headers: targetHeaders,
+      cookies,
+    }),
+  });
+  return res.info;
+}
+
+async function analyzeCurrentUrl(silent = false, allowStreamFallback = true, triedUrls = null) {
   const target = getEffectiveTarget();
   const url = target.url || $("input-url").value.trim();
   if (!/^https?:\/\//i.test(url)) {
@@ -808,33 +919,65 @@ async function analyzeCurrentUrl(silent = false, allowStreamFallback = true) {
     return;
   }
 
+  const tried = triedUrls instanceof Set ? triedUrls : new Set();
+  tried.add(url);
+
   const btn = $("btn-analyze");
   btn.disabled = true;
   btn.textContent = "Analisando...";
   if (!silent) setFeedback("");
 
   try {
-    const cookies = await getScopedCookiesForRequest(url, target.headers?.Referer);
-    const res = await apiFetch("/api/analyze", {
-      method: "POST",
-      body: JSON.stringify({
-        url,
-        referer: state.activeTabUrl || undefined,
-        user_agent: navigator.userAgent,
-        headers: target.headers,
-        cookies,
-      }),
-    });
-    const info = res.info;
+    let info = await fetchAnalyzeInfo(url, target.headers);
+
+    // If the auto-selected stream looks like a short preview/autoplay loop (e.g. 6s teaser on Panda Video),
+    // automatically probe up to 2 other stream candidates and switch to the full-length video.
+    if (allowStreamFallback && !state.userSelectedSource && target.kind === "stream") {
+      const dur = Number(info.duration) || 0;
+      const pageDurations = ((state.pageScan && state.pageScan.media) || [])
+        .filter((m) => m.tag === "video" && Number.isFinite(m.duration) && m.duration > 0)
+        .map((m) => m.duration);
+      const pageVideoDuration = pageDurations.length ? Math.max(...pageDurations) : 0;
+      const noResolutions = !Array.isArray(info.resolutions) || info.resolutions.length === 0;
+      const looksLikeShortPreview =
+        dur > 0 &&
+        dur <= 15 &&
+        ((pageVideoDuration >= 30 && dur < pageVideoDuration * 0.35) || noResolutions);
+
+      if (looksLikeShortPreview) {
+        const altCandidates = Array.from(state.sourceMetaByUrl.values())
+          .filter((m) => !tried.has(m.url) && ["stream", "direct_video"].includes(m.kind))
+          .slice(0, 2);
+        for (const alt of altCandidates) {
+          tried.add(alt.url);
+          try {
+            const altInfo = await fetchAnalyzeInfo(alt.url, alt.headers);
+            const altDur = Number(altInfo.duration) || 0;
+            if (altDur >= 20 && altDur > dur * 2) {
+              info = altInfo;
+              $("select-source").value = alt.url;
+              state.selectedSourceUrl = alt.url;
+              state.selectedSourceKind = alt.kind;
+              break;
+            }
+          } catch {
+            // Try next candidate
+          }
+        }
+      }
+    }
+
     state.analyzedInfo = info;
     populateQualityDropdowns(info.resolutions);
     const preferredTitle = state.pageScan?.title || state.activeTabTitle || info.title;
     const isGeneric = /^(master|playlist|index|manifest|video|stream|chunklist)$/i.test(
       (info.title || "").trim()
     );
+    const videoPoster =
+      state.pageScan?.media?.find((m) => m.tag === "video" && m.poster)?.poster || "";
     updatePreviewCard({
       title: isGeneric && preferredTitle ? preferredTitle : info.title,
-      thumbnail: info.thumbnail || state.pageScan?.ogImage || "",
+      thumbnail: info.thumbnail || videoPoster || state.pageScan?.ogImage || "",
       duration: info.duration,
       site: info.site,
       maxRes: info.resolutions && info.resolutions.length ? info.resolutions[0] : null,
@@ -843,9 +986,9 @@ async function analyzeCurrentUrl(silent = false, allowStreamFallback = true) {
       setFeedback("Mídia analisada e pronta para download.", "success");
     }
   } catch (err) {
-    if (allowStreamFallback && target.kind === "page") {
-      const alt = Array.from(state.sourceMetaByUrl.values()).find((m) =>
-        ["stream", "embed", "direct_video"].includes(m.kind)
+    if (allowStreamFallback && (target.kind === "page" || target.kind === "embed")) {
+      const alt = Array.from(state.sourceMetaByUrl.values()).find(
+        (m) => !tried.has(m.url) && ["stream", "direct_video"].includes(m.kind)
       );
       if (alt) {
         $("select-source").value = alt.url;
@@ -853,7 +996,7 @@ async function analyzeCurrentUrl(silent = false, allowStreamFallback = true) {
         state.selectedSourceKind = alt.kind;
         btn.disabled = false;
         btn.textContent = "Analisar";
-        await analyzeCurrentUrl(silent, false);
+        await analyzeCurrentUrl(silent, false, tried);
         return;
       }
     }
@@ -1881,6 +2024,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     const opt = e.target.selectedOptions[0];
     state.selectedSourceUrl = e.target.value;
     state.selectedSourceKind = (opt && opt.dataset.kind) || "page";
+    state.userSelectedSource = true;
+    if (state.serverOnline) {
+      analyzeCurrentUrl(true);
+    }
   });
 
   $("btn-toggle-diag").addEventListener("click", () => {
@@ -1906,12 +2053,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   $("input-url").addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
+      state.userSelectedSource = false;
       resetFilenameOverride();
       refreshSourcesStrip();
       analyzeCurrentUrl(false);
     }
   });
   $("input-url").addEventListener("change", () => {
+    state.userSelectedSource = false;
     resetFilenameOverride();
   });
 

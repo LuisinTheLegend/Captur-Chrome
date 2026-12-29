@@ -5,7 +5,9 @@ const SUBTITLE_EXT_RE = /\.(vtt|srt)(\?|#|$)/i;
 const STATIC_IGNORE_RE =
   /\.(js|mjs|css|svg|png|jpg|jpeg|webp|gif|woff2?|ttf|eot|ico|vtt|srt|ts|m4s|key)(\?|#|$)/i;
 const EMBED_URL_RE =
-  /(player\.vimeo\.com\/video\/\d+|fast\.wistia\.(net|com)\/embed\/(iframe|medias)\/[a-zA-Z0-9]+|iframe\.mediadelivery\.net\/embed\/|iframe\.videodelivery\.net\/|customer-[a-z0-9]+\.cloudflarestream\.com\/.*\/iframe|youtube(-nocookie)?\.com\/embed\/|loom\.com\/embed\/|players\.brightcove\.net\/|play\.vidyard\.com\/|video\.gumlet\.io\/embed\/)/i;
+  /(player\.vimeo\.com\/video\/\d+|fast\.wistia\.(net|com)\/embed\/(iframe|medias)\/[a-zA-Z0-9]+|player[-a-z0-9]*\.tv\.pandavideo\.com\.br\/embed\/?|iframe\.mediadelivery\.net\/embed\/|iframe\.videodelivery\.net\/|customer-[a-z0-9]+\.cloudflarestream\.com\/.*\/iframe|youtube(-nocookie)?\.com\/embed\/|loom\.com\/embed\/|players\.brightcove\.net\/|play\.vidyard\.com\/|video\.gumlet\.io\/embed\/)/i;
+const PREVIEW_HINT_RE =
+  /(^|[\/_\-.?&=])(preview|smart[_-]?autoplay|autoplay|teaser|trailer|thumb(nail)?s?|storyboard|sprite|sample|bumper|preroll|pre[_-]?roll|loop|clip|short)([\/_\-.?&=]|$)/i;
 const KNOWN_STREAM_HOST_RE =
   /(vimeo|vimeocdn|wistia|mediadelivery|cloudflarestream|videodelivery|mux\.com|b-cdn\.net|pandavideo|brightcove|vidyard|gumlet|jwplayer|cloudfront|akamai|fastly|learnworlds)/i;
 const ALLOWED_HEADERS = {
@@ -156,24 +158,32 @@ function classifyMedia(url, contentType, resourceType = "") {
     (/(\/hls\/|manifest)/i.test(normalizedUrl) && /m3u8/i.test(normalizedUrl)) ||
     ct.includes("mpegurl")
   ) {
+    if (PREVIEW_HINT_RE.test(normalizedUrl)) {
+      return {
+        url: normalizedUrl,
+        kind: "hls",
+        priority: 35,
+        label: "Preview / Autoplay (.m3u8)",
+      };
+    }
     const isAudioOnly = /(^|[\/_\-.])(audio|a\d+|_a)(\.|[\/_\-]|$)|\/audio\//i.test(normalizedUrl);
     if (isAudioOnly) {
       return {
         url: normalizedUrl,
         kind: "hls",
-        priority: 70,
+        priority: 55,
         label: "Stream HLS Áudio (.m3u8)",
       };
     }
     const isVariant =
       /(^|[\/_\-.])(2160|1440|1080|720|540|480|360|240|144)p?([\/_\-.]|$)|chunklist|video[_-]?\d|variant|rendition|media[_-]?\d/i.test(
         normalizedUrl
-      );
+      ) || /(^|[\/_\-.])video\.m3u8(\?|#|$)/i.test(normalizedUrl);
     if (isVariant) {
       return {
         url: normalizedUrl,
         kind: "hls",
-        priority: 82,
+        priority: 95,
         label: "Stream HLS Variante (.m3u8)",
       };
     }
@@ -181,7 +191,7 @@ function classifyMedia(url, contentType, resourceType = "") {
       return {
         url: normalizedUrl,
         kind: "hls",
-        priority: 105,
+        priority: 115,
         label: "Stream HLS Principal (.m3u8)",
       };
     }
@@ -189,31 +199,37 @@ function classifyMedia(url, contentType, resourceType = "") {
       return {
         url: normalizedUrl,
         kind: "hls",
-        priority: 98,
+        priority: 110,
         label: "Stream HLS Principal (.m3u8)",
       };
     }
     return {
       url: normalizedUrl,
       kind: "hls",
-      priority: 85,
+      priority: 100,
       label: "Stream HLS (.m3u8)",
     };
   }
   if (/\.mpd(\?|#|\/|$)/i.test(normalizedUrl) || ct.includes("dash+xml")) {
-    return { url: normalizedUrl, kind: "dash", priority: 95, label: "Stream DASH (.mpd)" };
+    if (PREVIEW_HINT_RE.test(normalizedUrl)) {
+      return { url: normalizedUrl, kind: "dash", priority: 35, label: "Preview / Autoplay (.mpd)" };
+    }
+    return { url: normalizedUrl, kind: "dash", priority: 105, label: "Stream DASH (.mpd)" };
   }
   if (
     EMBED_URL_RE.test(normalizedUrl) ||
     (resourceType === "sub_frame" && KNOWN_STREAM_HOST_RE.test(normalizedUrl) && /embed|player|video/i.test(normalizedUrl))
   ) {
-    return { url: normalizedUrl, kind: "embed", priority: 90, label: "Player incorporado" };
+    return { url: normalizedUrl, kind: "embed", priority: 60, label: "Player incorporado" };
   }
   if (/embed-ssl\.wistia\.com\/deliveries\/[a-zA-Z0-9]+\.bin/i.test(normalizedUrl)) {
-    return { url: normalizedUrl, kind: "video", priority: 80, label: "Vídeo Wistia (.bin)" };
+    return { url: normalizedUrl, kind: "video", priority: 92, label: "Vídeo Wistia (.bin)" };
   }
   if (ct.startsWith("video/") || /\.(mp4|webm|mov|m4v)(\?|#|\/|$)/i.test(normalizedUrl)) {
-    return { url: normalizedUrl, kind: "video", priority: 65, label: "Vídeo direto" };
+    if (PREVIEW_HINT_RE.test(normalizedUrl)) {
+      return { url: normalizedUrl, kind: "video", priority: 35, label: "Preview direto" };
+    }
+    return { url: normalizedUrl, kind: "video", priority: 88, label: "Vídeo direto" };
   }
   if (ct.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|opus)(\?|#|\/|$)/i.test(normalizedUrl)) {
     return { url: normalizedUrl, kind: "audio", priority: 40, label: "Áudio direto" };
@@ -260,9 +276,15 @@ async function recordMedia(tabId, rawUrl, contentType, contentLength, resourceTy
   try {
     const parsed = new URL(url);
     const parts = parsed.pathname.split("/").filter(Boolean);
-    shortName = parts.length
-      ? `${parsed.hostname} / ${decodeURIComponent(parts[parts.length - 1]).slice(0, 32)}`
-      : parsed.hostname;
+    const host = parsed.hostname.length > 22 ? `${parsed.hostname.slice(0, 20)}…` : parsed.hostname;
+    if (parts.length) {
+      const last = decodeURIComponent(parts[parts.length - 1]).slice(0, 28);
+      const prev = parts.length >= 2 ? decodeURIComponent(parts[parts.length - 2]) : "";
+      const tail = prev && prev.length <= 20 ? `${prev}/${last}` : last;
+      shortName = `${tail} · ${host}`;
+    } else {
+      shortName = host;
+    }
   } catch {
     shortName = info.label;
   }
@@ -316,6 +338,16 @@ chrome.webRequest.onSendHeaders.addListener(
     if (Object.keys(captured).length > 0) {
       requestHeadersCache.set(details.requestId, { headers: captured, ts: Date.now() });
       pruneReqCache();
+      // Attach headers retroactively if onBeforeRequest recorded the media before onSendHeaders fired
+      const cachedList = tabMediaCache.get(details.tabId);
+      if (cachedList && cachedList.length) {
+        const normalizedUrl = normalizeDetectedUrl(details.url);
+        const existing = cachedList.find((item) => item.url === normalizedUrl && !item.headers);
+        if (existing) {
+          existing.headers = captured;
+          saveTabMedia(details.tabId, cachedList);
+        }
+      }
     }
   },
   { urls: ["<all_urls>"] },
@@ -362,7 +394,8 @@ chrome.webRequest.onHeadersReceived.addListener(
       /^(video|audio)\//i.test(contentType) ||
       /mpegurl|dash\+xml/i.test(contentType) ||
       MEDIA_EXT_RE.test(details.url) ||
-      EMBED_URL_RE.test(details.url)
+      EMBED_URL_RE.test(details.url) ||
+      (details.type === "sub_frame" && KNOWN_STREAM_HOST_RE.test(details.url))
     ) {
       const cached = requestHeadersCache.get(details.requestId);
       requestHeadersCache.delete(details.requestId);
@@ -500,7 +533,7 @@ async function scanAllFrames(tabId) {
 
       const perfMedia = [];
       const perfRe =
-        /\.(m3u8|mpd|mp4|webm|mov|m4v)(\?|#|\/|$)|embed\/medias\/[a-zA-Z0-9]+|deliveries\/[a-zA-Z0-9]+\.bin|vimeocdn\.com\/.*\/(master|playlist)\.json|(cloudflarestream|videodelivery|mediadelivery|stream\.mux\.com|pandavideo)/i;
+        /\.(m3u8|mpd|mp4|webm|mov|m4v)(\?|#|\/|$)|embed\/medias\/[a-zA-Z0-9]+|deliveries\/[a-zA-Z0-9]+\.bin|vimeocdn\.com\/.*\/(master|playlist)\.json|(cloudflarestream|videodelivery|mediadelivery|stream\.mux\.com|player[-a-z0-9]*\.tv\.pandavideo\.com\.br\/embed)/i;
       const staticRe = /\.(js|mjs|css|svg|png|jpg|jpeg|webp|gif|woff2?|ico|vtt|srt|ts|m4s|key)(\?|#|$)/i;
       try {
         const entries = performance.getEntriesByType("resource") || [];
